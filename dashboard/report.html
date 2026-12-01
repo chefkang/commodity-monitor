@@ -351,31 +351,41 @@
         }
 
         function shouldPreferCandidate(basePayload, candidatePayload) {
+          // Compare real per-material trade dates before page generation time.
+          // A later rebuild must never replace known prices with older history.
+          function datedRows(payload) {
+            var dates = Object.create(null);
+            var rows = payload && Array.isArray(payload.latest) ? payload.latest : [];
+            rows.forEach(function (row) {
+              if (!row || !row.material_id || row.provider === "manual") return;
+              var date = String(row.date || "");
+              if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return;
+              var parsed = Date.parse(date + "T00:00:00Z");
+              if (!Number.isFinite(parsed) || new Date(parsed).toISOString().slice(0, 10) !== date) return;
+              if (row.price === null || row.price === undefined || !Number.isFinite(Number(row.price))) return;
+              dates[row.material_id] = date;
+            });
+            return dates;
+          }
+          var baseDates = datedRows(basePayload);
+          var candidateDates = datedRows(candidatePayload);
+          var ids = Object.keys(baseDates);
+          var hasNewerDate = false;
+          for (var i = 0; i < ids.length; i++) {
+            var id = ids[i];
+            if (!candidateDates[id] || candidateDates[id] < baseDates[id]) return false;
+            if (candidateDates[id] > baseDates[id]) hasNewerDate = true;
+          }
+          if (hasNewerDate || (!ids.length && Object.keys(candidateDates).length)) return true;
           var baseGeneratedAt = parseGeneratedAtMs(basePayload);
           var candidateGeneratedAt = parseGeneratedAtMs(candidatePayload);
-
-          if (candidateGeneratedAt !== null && baseGeneratedAt === null) {
-            return true;
-          }
-
-          if (
-            candidateGeneratedAt !== null &&
-            baseGeneratedAt !== null &&
-            candidateGeneratedAt > baseGeneratedAt + PUBLIC_LAG_TOLERANCE_MS
-          ) {
-            return true;
-          }
-
+          if (candidateGeneratedAt !== null && baseGeneratedAt === null) return true;
+          if (candidateGeneratedAt !== null && baseGeneratedAt !== null &&
+              candidateGeneratedAt > baseGeneratedAt + PUBLIC_LAG_TOLERANCE_MS) return true;
           if (latestCount(candidatePayload) !== latestCount(basePayload)) {
-            if (candidateGeneratedAt === null) {
-              return baseGeneratedAt === null;
-            }
-            return (
-              baseGeneratedAt === null ||
-              candidateGeneratedAt >= baseGeneratedAt
-            );
+            if (candidateGeneratedAt === null) return baseGeneratedAt === null;
+            return baseGeneratedAt === null || candidateGeneratedAt >= baseGeneratedAt;
           }
-
           return false;
         }
 

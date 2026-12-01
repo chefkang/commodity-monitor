@@ -70,6 +70,83 @@ function Parse-DateValue {
   }
 }
 
+# Keep this content comparison identical in the health check and publish trigger.
+# Market dates are compared with the other payload, never with today's calendar date.
+function ConvertTo-TradeDateKey {
+  param($Value)
+
+  $text = ([string]$Value).Trim()
+  $parsed = [datetime]::MinValue
+  if ([datetime]::TryParseExact($text, "yyyy-MM-dd", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$parsed)) {
+    return $parsed.ToString("yyyy-MM-dd")
+  }
+  return $null
+}
+
+function Get-TradeDateIndex {
+  param($Payload)
+
+  $index = @{}
+  if ($Payload) {
+    foreach ($item in @($Payload.latest)) {
+      $id = ([string]$item.material_id).Trim()
+      $date = ConvertTo-TradeDateKey $item.date
+      if ($id -and $date -and (-not $index.ContainsKey($id) -or $date -gt $index[$id])) {
+        $index[$id] = $date
+      }
+    }
+  }
+  return $index
+}
+
+function Compare-TradeDateContent {
+  param($LocalPayload, $PublicPayload)
+
+  $localDates = Get-TradeDateIndex -Payload $LocalPayload
+  $publicDates = Get-TradeDateIndex -Payload $PublicPayload
+  $regressed = @()
+  $missing = @()
+  $advanced = @()
+  $sameCount = 0
+  foreach ($id in @($localDates.Keys | Sort-Object)) {
+    if (-not $publicDates.ContainsKey($id)) {
+      $missing += $id
+    } elseif ($publicDates[$id] -lt $localDates[$id]) {
+      $regressed += [pscustomobject]@{ material_id = $id; local_date = $localDates[$id]; public_date = $publicDates[$id] }
+    } elseif ($publicDates[$id] -gt $localDates[$id]) {
+      $advanced += [pscustomobject]@{ material_id = $id; local_date = $localDates[$id]; public_date = $publicDates[$id] }
+    } else {
+      $sameCount += 1
+    }
+  }
+
+  $localLatest = ConvertTo-TradeDateKey $LocalPayload.latest_trade_date
+  $publicLatest = ConvertTo-TradeDateKey $PublicPayload.latest_trade_date
+  $declaredBehind = [bool]($localLatest -and $publicLatest -and $publicLatest -lt $localLatest)
+  $declaredAhead = [bool]($localLatest -and $publicLatest -and $publicLatest -gt $localLatest)
+  # A declared current trade date may precede individual source rollover in the
+  # morning. When material dates are available, their actual content is decisive.
+  $localActualLatest = @($localDates.Values | Sort-Object -Descending | Select-Object -First 1)
+  $declaredContentBehind = ($declaredBehind -and ($localDates.Count -eq 0 -or ($localActualLatest.Count -gt 0 -and $localActualLatest[0] -gt $publicLatest)))
+  $isRegressed = ($regressed.Count -gt 0 -or $missing.Count -gt 0 -or $declaredContentBehind)
+  $isAdvanced = (-not $isRegressed -and ($advanced.Count -gt 0 -or ($localDates.Count -eq 0 -and $declaredAhead)))
+  return [pscustomobject]@{
+    public_regressed = $isRegressed
+    public_advanced = $isAdvanced
+    local_dated_item_count = $localDates.Count
+    public_dated_item_count = $publicDates.Count
+    compared_item_count = $sameCount + $regressed.Count + $advanced.Count
+    regressed_item_count = $regressed.Count
+    missing_item_count = $missing.Count
+    advanced_item_count = $advanced.Count
+    same_item_count = $sameCount
+    declared_latest_trade_date_behind = $declaredBehind
+    regressed_items = @($regressed)
+    missing_material_ids = @($missing)
+    advanced_items = @($advanced)
+  }
+}
+
 function Get-TradeDateCoverage {
   param($Payload)
 
@@ -159,6 +236,7 @@ function Get-LocalState {
   }
 
   return [pscustomobject]@{
+    latest = @($latest.latest | Select-Object material_id, date)
     generated_at = Parse-DateValue $latest.generated_at
     latest_trade_date = $tradeDateCoverage.latest_trade_date
     latest_trade_date_count = $tradeDateCoverage.latest_trade_date_count
@@ -186,6 +264,7 @@ function Get-PublicState {
     $tradeDateCoverage = Get-TradeDateCoverage -Payload $payload
     return [pscustomobject]@{
       ok = $true
+      latest = @($payload.latest | Select-Object material_id, date)
       generated_at = Parse-DateValue $payload.generated_at
       latest_trade_date = $tradeDateCoverage.latest_trade_date
       latest_trade_date_count = $tradeDateCoverage.latest_trade_date_count
@@ -201,6 +280,7 @@ function Get-PublicState {
   } catch {
     return [pscustomobject]@{
       ok = $false
+      latest = @()
       generated_at = $null
       latest_trade_date = $null
       latest_trade_date_count = 0
@@ -608,19 +688,33 @@ function Get-OpenPreference {
     $LocalGeneratedAt,
     [string]$LocalLatestTradeDate,
     $PublicState,
-    [int]$ToleranceMinutes
+    [int]$ToleranceMinutes,
+    $LocalState = $null
   )
 
+  if (-not $LocalState) { $LocalState = [pscustomobject]@{ latest_trade_date = $LocalLatestTradeDate; latest = @() } }
+  $contentComparison = Compare-TradeDateContent -LocalPayload $LocalState -PublicPayload $PublicState
   $publicAheadLocal = Test-LocalBehindPublic -LocalGeneratedAt $LocalGeneratedAt -PublicGeneratedAt $PublicState.generated_at -ToleranceMinutes $ToleranceMinutes
   $publicLeadMinutes = Get-LocalLagMinutes -LocalGeneratedAt $LocalGeneratedAt -PublicGeneratedAt $PublicState.generated_at
 
-  if ($PublicState.ok -and $publicAheadLocal) {
+  if ($contentComparison.public_regressed) {
+    return [ordered]@{
+      preferred_source = "local"
+      public_ahead_local = $false
+      local_lag_minutes = $null
+      reason = "公网行情日期较本地回退或缺少已知原料，不能由更晚的生成时间抵消；优先保留本地行情。"
+    }
+  }
+
+  if ($PublicState.ok -and ($publicAheadLocal -or $contentComparison.public_advanced)) {
     $sameTradeDate = (
       -not [string]::IsNullOrWhiteSpace($LocalLatestTradeDate) -and
       -not [string]::IsNullOrWhiteSpace([string]$PublicState.latest_trade_date) -and
       $LocalLatestTradeDate -eq [string]$PublicState.latest_trade_date
     )
-    $reason = if ($publicLeadMinutes -ne $null -and $sameTradeDate) {
+    $reason = if ($contentComparison.public_advanced) {
+      "公网已知原料的行情交易日已推进，且没有回退或缺失本地已知日期；优先使用公网行情。"
+    } elseif ($publicLeadMinutes -ne $null -and $sameTradeDate) {
       "公网页面生成时间比本地新 $publicLeadMinutes 分钟，但两边最新交易日同为 $LocalLatestTradeDate；页面将优先加载公网实时数据。"
     } elseif ($publicLeadMinutes -ne $null) {
       "公网结果比本地新 $publicLeadMinutes 分钟，页面将优先加载公网实时数据。"
@@ -821,8 +915,9 @@ if (
 
 $localFresh = Test-FreshForSlot -GeneratedAt $local.generated_at -SlotTime $slotContext.slot_time -LatestTradeDate ([string]$local.latest_trade_date) -Slot $slotContext.slot -Schedule $slotContext
 $publicFresh = Test-FreshForSlot -GeneratedAt $public.generated_at -SlotTime $slotContext.slot_time -LatestTradeDate ([string]$public.latest_trade_date) -Slot $slotContext.slot -Schedule $slotContext
-$publicBehindLocal = Test-PublicBehindLocal -LocalGeneratedAt $local.generated_at -PublicGeneratedAt $public.generated_at -ToleranceMinutes $PublishLagToleranceMinutes
-$publicAheadLocal = Test-LocalBehindPublic -LocalGeneratedAt $local.generated_at -PublicGeneratedAt $public.generated_at -ToleranceMinutes $PublishLagToleranceMinutes
+$tradeDateComparison = Compare-TradeDateContent -LocalPayload $local -PublicPayload $public
+$publicBehindLocal = ($tradeDateComparison.public_regressed -or (-not $tradeDateComparison.public_advanced -and (Test-PublicBehindLocal -LocalGeneratedAt $local.generated_at -PublicGeneratedAt $public.generated_at -ToleranceMinutes $PublishLagToleranceMinutes)))
+$publicAheadLocal = (-not $tradeDateComparison.public_regressed -and ($tradeDateComparison.public_advanced -or (Test-LocalBehindPublic -LocalGeneratedAt $local.generated_at -PublicGeneratedAt $public.generated_at -ToleranceMinutes $PublishLagToleranceMinutes)))
 $publicLagMinutes = Get-PublicLagMinutes -LocalGeneratedAt $local.generated_at -PublicGeneratedAt $public.generated_at
 $localLagMinutes = Get-LocalLagMinutes -LocalGeneratedAt $local.generated_at -PublicGeneratedAt $public.generated_at
 $localMismatch = ($local.latest_news_count -eq 0 -and $local.cache_news_count -gt 0)
@@ -852,8 +947,9 @@ if ($repairAllowed -and (-not $localFresh -or $localNeedsRebuild)) {
   $localNeedsRebuild = ($localMismatch -or $local.refresh_warning_count -gt 0)
   $public = Get-PublicState
   $publicFresh = Test-FreshForSlot -GeneratedAt $public.generated_at -SlotTime $slotContext.slot_time -LatestTradeDate ([string]$public.latest_trade_date) -Slot $slotContext.slot -Schedule $slotContext
-  $publicBehindLocal = Test-PublicBehindLocal -LocalGeneratedAt $local.generated_at -PublicGeneratedAt $public.generated_at -ToleranceMinutes $PublishLagToleranceMinutes
-  $publicAheadLocal = Test-LocalBehindPublic -LocalGeneratedAt $local.generated_at -PublicGeneratedAt $public.generated_at -ToleranceMinutes $PublishLagToleranceMinutes
+  $tradeDateComparison = Compare-TradeDateContent -LocalPayload $local -PublicPayload $public
+  $publicBehindLocal = ($tradeDateComparison.public_regressed -or (-not $tradeDateComparison.public_advanced -and (Test-PublicBehindLocal -LocalGeneratedAt $local.generated_at -PublicGeneratedAt $public.generated_at -ToleranceMinutes $PublishLagToleranceMinutes)))
+  $publicAheadLocal = (-not $tradeDateComparison.public_regressed -and ($tradeDateComparison.public_advanced -or (Test-LocalBehindPublic -LocalGeneratedAt $local.generated_at -PublicGeneratedAt $public.generated_at -ToleranceMinutes $PublishLagToleranceMinutes)))
   $publicLagMinutes = Get-PublicLagMinutes -LocalGeneratedAt $local.generated_at -PublicGeneratedAt $public.generated_at
   $localLagMinutes = Get-LocalLagMinutes -LocalGeneratedAt $local.generated_at -PublicGeneratedAt $public.generated_at
 }
@@ -867,7 +963,7 @@ if ($repairAllowed -and $localFresh -and ($localRepaired -or -not $public.ok -or
     "-Slot", $slotContext.slot,
     "-SlotTimeIso", $slotContext.slot_time.ToString("o")
   )
-  if ($localRepaired) {
+  if ($localRepaired -or $tradeDateComparison.public_regressed) {
     $triggerArgs += "-ForceDispatch"
   }
   & powershell.exe @triggerArgs
@@ -878,13 +974,14 @@ if ($repairAllowed -and $localFresh -and ($localRepaired -or -not $public.ok -or
 
   $public = Get-PublicState
   $publicFresh = Test-FreshForSlot -GeneratedAt $public.generated_at -SlotTime $slotContext.slot_time -LatestTradeDate ([string]$public.latest_trade_date) -Slot $slotContext.slot -Schedule $slotContext
-  $publicBehindLocal = Test-PublicBehindLocal -LocalGeneratedAt $local.generated_at -PublicGeneratedAt $public.generated_at -ToleranceMinutes $PublishLagToleranceMinutes
-  $publicAheadLocal = Test-LocalBehindPublic -LocalGeneratedAt $local.generated_at -PublicGeneratedAt $public.generated_at -ToleranceMinutes $PublishLagToleranceMinutes
+  $tradeDateComparison = Compare-TradeDateContent -LocalPayload $local -PublicPayload $public
+  $publicBehindLocal = ($tradeDateComparison.public_regressed -or (-not $tradeDateComparison.public_advanced -and (Test-PublicBehindLocal -LocalGeneratedAt $local.generated_at -PublicGeneratedAt $public.generated_at -ToleranceMinutes $PublishLagToleranceMinutes)))
+  $publicAheadLocal = (-not $tradeDateComparison.public_regressed -and ($tradeDateComparison.public_advanced -or (Test-LocalBehindPublic -LocalGeneratedAt $local.generated_at -PublicGeneratedAt $public.generated_at -ToleranceMinutes $PublishLagToleranceMinutes)))
   $publicLagMinutes = Get-PublicLagMinutes -LocalGeneratedAt $local.generated_at -PublicGeneratedAt $public.generated_at
   $localLagMinutes = Get-LocalLagMinutes -LocalGeneratedAt $local.generated_at -PublicGeneratedAt $public.generated_at
 }
 
-if ($public.ok -and $publicAheadLocal -and $public.content) {
+if ($public.ok -and $publicAheadLocal -and -not $tradeDateComparison.public_regressed -and $public.content) {
   if (Sync-LocalDashboardData -Content $public.content -TargetPath $LocalDashboardData) {
     Write-Log "Repair: synced dashboard\\data.js from the fresher public payload."
     $repairActions.Add("Synced local dashboard data.js from the fresher public page.")
@@ -927,8 +1024,11 @@ if (-not [string]::IsNullOrWhiteSpace([string]$scheduleNote)) {
 if (-not [string]::IsNullOrWhiteSpace([string]$tradeDateNote)) {
   $combinedNoteParts += [string]$tradeDateNote
 }
+if ($public.ok -and $tradeDateComparison.public_regressed) {
+  $combinedNoteParts += "公网行情日期未追平本地（$($tradeDateComparison.regressed_item_count) 项日期回退、$($tradeDateComparison.missing_item_count) 项缺少有效日期）；生成时间较晚也不能抵消行情回退。"
+}
 $combinedNote = if ($combinedNoteParts.Count -gt 0) { $combinedNoteParts -join " " } else { $null }
-$openPreference = Get-OpenPreference -LocalGeneratedAt $local.generated_at -LocalLatestTradeDate $local.latest_trade_date -PublicState $public -ToleranceMinutes $PublishLagToleranceMinutes
+$openPreference = Get-OpenPreference -LocalGeneratedAt $local.generated_at -LocalLatestTradeDate $local.latest_trade_date -PublicState $public -ToleranceMinutes $PublishLagToleranceMinutes -LocalState $local
 
 $status = [ordered]@{
   checked_at = ([DateTimeOffset](Get-Date)).ToString("o")
@@ -946,6 +1046,7 @@ $status = [ordered]@{
   verdict = $verdict
   note = $combinedNote
   schedule_note = $scheduleNote
+  trade_date_comparison = $tradeDateComparison
   trade_date_note = $tradeDateNote
   local = [ordered]@{
     generated_at = if ($local.generated_at) { $local.generated_at.ToString("o") } else { $null }
@@ -977,6 +1078,9 @@ $status = [ordered]@{
     trade_date_distribution = @($public.trade_date_distribution)
     news_count = $public.news_count
     fresh_for_slot = $publicFresh
+    trade_date_regression = $tradeDateComparison.public_regressed
+    regressed_item_count = $tradeDateComparison.regressed_item_count
+    missing_item_count = $tradeDateComparison.missing_item_count
     lagging_local = $publicBehindLocal
     lag_minutes = $publicLagMinutes
     error = $public.error

@@ -113,32 +113,43 @@
   }
 
   function shouldPromoteCandidatePayload(basePayload, candidatePayload) {
-    const baseGeneratedAt = parseGeneratedAtMs(basePayload);
-    const candidateGeneratedAt = parseGeneratedAtMs(candidatePayload);
-
-    if (candidateGeneratedAt !== null && baseGeneratedAt === null) {
-      return true;
-    }
-
-    if (
-      candidateGeneratedAt !== null &&
-      baseGeneratedAt !== null &&
-      candidateGeneratedAt > baseGeneratedAt + publicLagToleranceMs
-    ) {
-      return true;
-    }
-
-    if (latestCount(candidatePayload) !== latestCount(basePayload)) {
-      if (candidateGeneratedAt === null) {
-        return baseGeneratedAt === null;
-      }
-      return (
-        baseGeneratedAt === null || candidateGeneratedAt >= baseGeneratedAt
-      );
-    }
-
-    return false;
-  }
+          // Compare real per-material trade dates before page generation time.
+          // A later rebuild must never replace known prices with older history.
+          function datedRows(payload) {
+            var dates = Object.create(null);
+            var rows = payload && Array.isArray(payload.latest) ? payload.latest : [];
+            rows.forEach(function (row) {
+              if (!row || !row.material_id || row.provider === "manual") return;
+              var date = String(row.date || "");
+              if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return;
+              var parsed = Date.parse(date + "T00:00:00Z");
+              if (!Number.isFinite(parsed) || new Date(parsed).toISOString().slice(0, 10) !== date) return;
+              if (row.price === null || row.price === undefined || !Number.isFinite(Number(row.price))) return;
+              dates[row.material_id] = date;
+            });
+            return dates;
+          }
+          var baseDates = datedRows(basePayload);
+          var candidateDates = datedRows(candidatePayload);
+          var ids = Object.keys(baseDates);
+          var hasNewerDate = false;
+          for (var i = 0; i < ids.length; i++) {
+            var id = ids[i];
+            if (!candidateDates[id] || candidateDates[id] < baseDates[id]) return false;
+            if (candidateDates[id] > baseDates[id]) hasNewerDate = true;
+          }
+          if (hasNewerDate || (!ids.length && Object.keys(candidateDates).length)) return true;
+          var baseGeneratedAt = parseGeneratedAtMs(basePayload);
+          var candidateGeneratedAt = parseGeneratedAtMs(candidatePayload);
+          if (candidateGeneratedAt !== null && baseGeneratedAt === null) return true;
+          if (candidateGeneratedAt !== null && baseGeneratedAt !== null &&
+              candidateGeneratedAt > baseGeneratedAt + publicLagToleranceMs) return true;
+          if (latestCount(candidatePayload) !== latestCount(basePayload)) {
+            if (candidateGeneratedAt === null) return baseGeneratedAt === null;
+            return baseGeneratedAt === null || candidateGeneratedAt >= baseGeneratedAt;
+          }
+          return false;
+        }
 
   const beijingFormatter = new Intl.DateTimeFormat("en-CA", {
     timeZone: "Asia/Shanghai",
@@ -506,13 +517,56 @@
     document.title = "迈瑟伦原材料价格监测";
   }
 
+  function completedMarketWeekdays(fromDay, untilDay) {
+    // Count only complete Monday-Friday days after the quote date and before
+    // today's Beijing date.  This is an estimate, not an exchange/holiday calendar.
+    const fullDays = Math.max(0, Math.floor((untilDay - fromDay) / 86400000) - 1);
+    let count = Math.floor(fullDays / 7) * 5;
+    for (let offset = 1; offset <= fullDays % 7; offset += 1) {
+      const weekday = new Date(fromDay + offset * 86400000).getUTCDay();
+      if (weekday !== 0 && weekday !== 6) count += 1;
+    }
+    return count;
+  }
+
+  function staleMarketDateNotice(now) {
+    const parts = beijingParts(now);
+    const todayDay = Date.UTC(parts.year, parts.month - 1, parts.day);
+    const rows = Array.isArray(data.latest) ? data.latest : [];
+    const datedRows = rows.map((item) => {
+      const value = String(item && item.date ? item.date : "").trim();
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
+      const date = new Date(`${value}T00:00:00Z`);
+      const day = date.getTime();
+      if (!Number.isFinite(day) || date.toISOString().slice(0, 10) !== value || day > todayDay) return null;
+      return day;
+    }).filter((day) => day !== null);
+    if (!datedRows.length) return null;
+    const latestDay = Math.max(...datedRows);
+    const elapsedWorkdays = completedMarketWeekdays(latestDay, todayDay);
+    if (elapsedWorkdays < 3) return null;
+    const latestDate = new Date(latestDay).toISOString().slice(0, 10);
+    return {
+      level: "warning",
+      mode: "market-dates-stale",
+      headerLabel: "整体行情明显滞后",
+      title: "页面已生成，但行情日期滞后，需检查采集",
+      lines: [
+        `可核实日期的 ${datedRows.length}/${rows.length} 项行情中，最新日期仍为 ${latestDate}；按北京时间，已跨过 ${elapsedWorkdays} 个完整工作日（按周一至周五估算，不含今天）。`,
+        "页面生成时间较新，不代表行情已更新；请检查采集结果、来源与缓存回退，核实后再使用采购建议。",
+      ],
+    };
+  }
+
   function freshnessNotice() {
+    const now = new Date();
+    const marketDateNotice = staleMarketDateNotice(now);
+    if (marketDateNotice) return marketDateNotice;
     const generatedAt = data.generated_at ? new Date(data.generated_at) : null;
     if (!generatedAt || Number.isNaN(generatedAt.getTime())) {
       return null;
     }
 
-    const now = new Date();
     const parts = beijingParts(now);
     const currentMinutes = parts.hour * 60 + parts.minute;
     const morningSlot = beijingSlotTime(parts, 10);

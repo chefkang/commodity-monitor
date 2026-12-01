@@ -121,6 +121,9 @@ jobs:
       - name: Refresh commodity data
         run: python -u scripts/commodity_monitor.py --backfill-days 180
 
+      - name: Reject market date regressions
+        run: python scripts/verify_market_data.py
+
       - name: Build public site
         run: python scripts/build_public_site.py
 

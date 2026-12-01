@@ -42,6 +42,12 @@ MANUAL_PRICE_CSV = DATA_DIR / "manual_prices.csv"
 TIMEZONE = ZoneInfo("Asia/Shanghai")
 AKSHARE_TIMEOUT_SECONDS = int(os.environ.get("COMMODITY_MONITOR_AKSHARE_TIMEOUT_SECONDS", "240"))
 REFRESH_LOCK_DIR = RUNTIME_DIR / "locks" / "commodity-monitor-refresh.lock"
+BASIS_NAMES = {
+    "CU": "铜", "AL": "铝", "SN": "锡", "LC": "碳酸锂", "PP": "聚丙烯",
+    "V": "聚氯乙烯", "L": "聚乙烯", "SI": "工业硅", "RU": "天然橡胶",
+    "SP": "纸浆", "FG": "玻璃", "EB": "苯乙烯", "NI": "镍", "ZN": "锌",
+    "HC": "热轧卷板", "I": "铁矿石", "AG": "白银",
+}
 
 
 UP_KEYWORDS = [
@@ -231,7 +237,8 @@ def clean_float(value: Any) -> float | None:
     if text in {"", "-", "nan", "None"}:
         return None
     try:
-        return float(text)
+        number = float(text)
+        return number if math.isfinite(number) else None
     except ValueError:
         return None
 
@@ -253,6 +260,28 @@ def infer_mmdd(mmdd: str, today: date) -> str:
     return guessed.isoformat()
 
 
+def filter_requested_basis_table(table: pd.DataFrame, symbols: list[str]) -> pd.DataFrame:
+    """Isolate requested rows before AKShare encounters new, unmapped commodities."""
+    if not {0, 1, 2, 3, 5, 6}.issubset(table.columns):
+        raise ValueError("Unrecognized Sunsirs basis table columns")
+    unknown = sorted(set(symbols) - set(BASIS_NAMES))
+    if unknown:
+        raise ValueError(f"No verified basis name mapping for {unknown}")
+    names = {BASIS_NAMES[symbol] for symbol in symbols}
+    return table.loc[table[0].astype(str).str.replace(r"\s+", "", regex=True).isin(names)].copy()
+
+
+def published_basis_end(end: date) -> date:
+    """The daily spot/futures comparison is published at 16:30 Beijing time."""
+    current = now_cn()
+    result = min(end, current.date())
+    if result == current.date() and (current.hour, current.minute) < (16, 30):
+        result -= timedelta(days=1)
+    while result.weekday() >= 5:
+        result -= timedelta(days=1)
+    return result
+
+
 def fetch_akshare_rows(start: date, end: date, symbols: list[str]) -> list[dict[str, Any]]:
     helper = """
 import json
@@ -261,11 +290,17 @@ import warnings
 from pathlib import Path
 
 import akshare as ak
+import akshare.futures.futures_basis as basis
+
+sys.path.insert(0, sys.argv[5])
+from commodity_monitor import filter_requested_basis_table
 
 output_path = Path(sys.argv[1])
 start_day = sys.argv[2]
 end_day = sys.argv[3]
 symbols = json.loads(sys.argv[4])
+original_check = basis._check_information
+basis._check_information = lambda table, day: original_check(filter_requested_basis_table(table, symbols), day)
 
 with warnings.catch_warnings():
     warnings.simplefilter("ignore")
@@ -289,10 +324,12 @@ output_path.write_text(df.to_json(orient="records", force_ascii=False), encoding
                     start.strftime("%Y%m%d"),
                     end.strftime("%Y%m%d"),
                     json.dumps(symbols, ensure_ascii=False),
+                    str(Path(__file__).resolve().parent),
                 ],
                 capture_output=True,
                 check=True,
                 encoding="utf-8",
+                errors="replace",
                 text=True,
                 timeout=AKSHARE_TIMEOUT_SECONDS,
             )
@@ -317,7 +354,9 @@ output_path.write_text(df.to_json(orient="records", force_ascii=False), encoding
         raise RuntimeError(f"AKShare returned invalid JSON: {snippet}") from exc
 
 
-def fetch_akshare_records(config: dict[str, Any], start: date, end: date) -> list[PriceRecord]:
+def fetch_akshare_records(
+    config: dict[str, Any], start: date, end: date, refresh_warnings: list[str] | None = None
+) -> list[PriceRecord]:
     materials = {
         item["symbol"]: item
         for item in config["materials"]
@@ -328,9 +367,13 @@ def fetch_akshare_records(config: dict[str, Any], start: date, end: date) -> lis
 
     symbols = list(materials.keys())
     records: list[PriceRecord] = []
-    rows = fetch_akshare_rows(start, end, symbols)
-    if not rows:
-        return records
+    basis_end = published_basis_end(end)
+    rows: list[dict[str, Any]] = []
+    if start <= basis_end:
+        try:
+            rows = fetch_akshare_rows(start, basis_end, symbols)
+        except Exception as exc:
+            add_price_warning(refresh_warnings, f"AKShare现期表抓取异常，尝试同口径直连补充：{type(exc).__name__}: {exc}")
 
     for row in rows:
         symbol = str(row.get("symbol", "")).strip()
@@ -361,30 +404,129 @@ def fetch_akshare_records(config: dict[str, Any], start: date, end: date) -> lis
                 dom_basis_rate=basis_rate,
             )
         )
+    # Keep backfill bounded; the existing verified history is retained by the merger.
+    recent_start = max(start, basis_end - timedelta(days=6))
+    present = {(record.date, record.symbol) for record in records}
+    session = requests.Session()
+    day = recent_start
+    while day <= basis_end:
+        missing = {symbol: material for symbol, material in materials.items() if (day.isoformat(), symbol) not in present}
+        if day.weekday() < 5 and missing:
+            try:
+                html = get_with_100ppi_check(session, f"https://www.100ppi.com/sf/day-{day.isoformat()}.html")
+                records.extend(parse_sunsirs_basis_records(html, day, missing, refresh_warnings))
+            except Exception as exc:
+                names = "、".join(material["name"] for material in missing.values())
+                add_price_warning(refresh_warnings, f"生意社现期表 {day.isoformat()}（{names}）未取得有效补充，沿用已有历史：{type(exc).__name__}: {exc}")
+        day += timedelta(days=1)
     return records
 
 
-def get_with_100ppi_check(session: requests.Session, url: str) -> str:
+def add_price_warning(warnings: list[str] | None, message: str) -> None:
+    if warnings is not None and message not in warnings:
+        warnings.append(message)
+    log_status(message, stream=sys.stderr)
+
+
+def parse_sunsirs_basis_records(
+    html: str, target_date: date, materials: dict[str, dict[str, Any]],
+    refresh_warnings: list[str] | None = None,
+) -> list[PriceRecord]:
+    """Parse only verified requested spot columns, ignoring unrelated new products."""
+    soup = BeautifulSoup(html, "lxml")
+    stamp = soup.select_one(".title2")
+    match = re.search(r"(\d{4})年(\d{1,2})月(\d{1,2})日", stamp.get_text() if stamp else "")
+    if not match or date(*(int(part) for part in match.groups())) != target_date:
+        raise ValueError(f"Basis table publication date does not match {target_date.isoformat()}")
+    table = soup.find("table", id="fdata")
+    rows = [row for row in table.find_all("tr") if row.find_parent("table") is table] if table else []
+    headers = [[re.sub(r"\s+", "", cell.get_text()) for cell in row.find_all(["td", "th"], recursive=False)] for row in rows[:2]]
+    if headers != [["商品", "现货", "最近合约", "主力合约"], ["价格", "代码", "价格", "现期差1", "代码", "价格", "现期差2"]]:
+        raise ValueError("Unrecognized Sunsirs spot/futures table headers")
+    text = re.sub(r"\s+", "", soup.get_text())
+    if not re.search(r"单位[:：]元/吨", text):
+        raise ValueError("Missing verified basis table unit 元/吨")
+    by_name = {BASIS_NAMES[symbol]: (symbol, material) for symbol, material in materials.items() if symbol in BASIS_NAMES}
+    records: list[PriceRecord] = []
+    seen: set[str] = set()
+    for row in rows[2:]:
+        cells = row.find_all(["td", "th"], recursive=False)
+        name = re.sub(r"\s+", "", cells[0].get_text()) if cells else ""
+        if name not in by_name:
+            continue
+        symbol, material = by_name[name]
+        seen.add(symbol)
+        try:
+            if len(cells) != 8:
+                raise ValueError("Unexpected spot/futures column count")
+            price = clean_float(cells[1].get_text())
+            if price is None or price <= 0:
+                raise ValueError("No valid spot price")
+            unit = material.get("unit", "元/吨")
+            notes = ""
+            if symbol == "AG":
+                if unit != "元/千克" or "白银为元/千克" not in text:
+                    raise ValueError("Silver unit not verified as 元/千克")
+            elif symbol == "FG":
+                if unit != "元/吨" or "玻璃现货为元/平方米" not in text:
+                    raise ValueError("Glass source unit not verified as 元/平方米")
+                price *= 80
+                notes = "生意社玻璃现货元/平方米按既有AKShare口径×80折算为元/吨；并非电子级玻纤布直接报价。"
+            elif unit != "元/吨":
+                raise ValueError(f"Unverified configured spot unit: {unit}")
+            near = clean_float(cells[3].get_text())
+            dominant = clean_float(cells[6].get_text())
+            records.append(PriceRecord(
+                date=target_date.isoformat(), material_id=material["id"], material_name=material["name"],
+                category=material["category"], price=price, unit=unit,
+                source="生意社现货与期货（同口径直连补充）", provider="akshare_basis", symbol=symbol,
+                source_date=target_date.isoformat(), near_contract_price=near,
+                dominant_contract_price=dominant,
+                dom_basis_rate=(dominant - price) / price if dominant is not None else None, notes=notes,
+            ))
+        except Exception as exc:
+            add_price_warning(refresh_warnings, f"生意社现期表 {target_date.isoformat()} {material['name']}数据校验失败，沿用已有历史：{exc}")
+    for symbol, material in materials.items():
+        if symbol not in seen:
+            add_price_warning(refresh_warnings, f"生意社现期表 {target_date.isoformat()} 缺少目标品种 {material['name']}，沿用已有历史。")
+    return records
+
+
+def get_with_100ppi_check(session: requests.Session, url: str, max_attempts: int = 2) -> str:
     headers = {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
             "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125 Safari/537.36"
         )
     }
-    response = session.get(url, headers=headers, timeout=25)
-    text = response.text
-    if "HW_CHECK" in text and "安全检查" in text:
-        match = re.search(r'var\s+_0x2\s*=\s*"([^"]+)"', text)
-        if match:
-            domain = re.sub(r"^https?://([^/]+).*$", r"\1", url)
-            session.cookies.set("HW_CHECK", match.group(1), domain=domain, path="/")
+    for attempt in range(max_attempts):
+        try:
             response = session.get(url, headers=headers, timeout=25)
+            response.raise_for_status()
             text = response.text
-    response.raise_for_status()
-    return text
+            if "HW_CHECK" in text:
+                match = re.search(r'var\s+_0x2\s*=\s*"([^"]+)"', text)
+                if match:
+                    domain = re.sub(r"^https?://([^/]+).*$", r"\1", url)
+                    session.cookies.set("HW_CHECK", match.group(1), domain=domain, path="/")
+                    response = session.get(url, headers=headers, timeout=25)
+                    response.raise_for_status()
+                    text = response.text
+            if not text.strip():
+                raise ValueError("Empty HTTP response body")
+            if "HW_CHECK" in text and not BeautifulSoup(text, "lxml").find("table"):
+                raise ValueError("Sunsirs cookie check did not return a data page")
+            return text
+        except (requests.RequestException, ValueError):
+            if attempt + 1 >= max_attempts:
+                raise
+            time.sleep(attempt + 1)
+    raise ValueError("No Sunsirs request attempts configured")
 
 
-def fetch_sunsirs_vane_records(config: dict[str, Any], today: date) -> list[PriceRecord]:
+def fetch_sunsirs_vane_records(
+    config: dict[str, Any], today: date, refresh_warnings: list[str] | None = None
+) -> list[PriceRecord]:
     records: list[PriceRecord] = []
     session = requests.Session()
     for material in config["materials"]:
@@ -401,23 +543,7 @@ def fetch_sunsirs_vane_records(config: dict[str, Any], today: date) -> list[Pric
             soup = BeautifulSoup(html, "lxml")
             lines = [line.strip() for line in soup.get_text("\n").splitlines() if line.strip()]
         except Exception as exc:
-            log_status(
-                f"Sunsirs fetch failed for {material['id']}: {type(exc).__name__}: {exc}",
-                stream=sys.stderr,
-            )
-            records.append(
-                PriceRecord(
-                    date=today.isoformat(),
-                    material_id=material["id"],
-                    material_name=material["name"],
-                    category=material["category"],
-                    price=math.nan,
-                    unit=material.get("unit", "元/吨"),
-                    source=source_name,
-                    provider="sunsirs_vane",
-                    notes=f"抓取失败: {type(exc).__name__}: {exc}",
-                )
-            )
+            add_price_warning(refresh_warnings, f"生意社 {material['name']}（{material['id']}）抓取失败，沿用已有历史：{type(exc).__name__}: {exc}")
             continue
 
         table_start = None
@@ -426,18 +552,28 @@ def fetch_sunsirs_vane_records(config: dict[str, Any], today: date) -> list[Pric
                 table_start = idx + 3
                 break
         if table_start is None:
+            add_price_warning(refresh_warnings, f"生意社 {material['name']}（{material['id']}）未找到价格表，沿用已有历史。")
             continue
 
+        before_count = len(records)
         pos = table_start
         while pos + 2 < len(lines):
             raw_date, raw_price, raw_change = lines[pos], lines[pos + 1], lines[pos + 2]
             if not re.fullmatch(r"\d{2}-\d{2}", raw_date):
                 break
             price = clean_float(raw_price)
-            if price is not None:
+            if price is not None and price > 0:
+                try:
+                    record_date = infer_mmdd(raw_date, today)
+                    if date.fromisoformat(record_date) > today:
+                        raise ValueError(f"Future source date: {record_date}")
+                except ValueError as exc:
+                    add_price_warning(refresh_warnings, f"生意社 {material['name']}（{material['id']}）忽略无效行情日期 {raw_date}：{exc}")
+                    pos += 3
+                    continue
                 records.append(
                     PriceRecord(
-                        date=infer_mmdd(raw_date, today),
+                        date=record_date,
                         material_id=material["id"],
                         material_name=material["name"],
                         category=material["category"],
@@ -445,12 +581,14 @@ def fetch_sunsirs_vane_records(config: dict[str, Any], today: date) -> list[Pric
                         unit=material.get("unit", "元/吨"),
                         source=source_name,
                         provider="sunsirs_vane",
-                        source_date=infer_mmdd(raw_date, today),
+                        source_date=record_date,
                         daily_change_pct=clean_float(raw_change),
                     )
                 )
             pos += 3
-    return [record for record in records if not math.isnan(record.price)]
+        if len(records) == before_count:
+            add_price_warning(refresh_warnings, f"生意社 {material['name']}（{material['id']}）价格表无有效价格，沿用已有历史。")
+    return records
 
 
 def load_manual_records(today: date) -> list[PriceRecord]:
@@ -1131,7 +1269,7 @@ def main() -> int:
 
         try:
             log_status("Fetching AKShare basis data...")
-            akshare_records = fetch_akshare_records(config, start, today)
+            akshare_records = fetch_akshare_records(config, start, today, refresh_warnings)
             log_status(f"AKShare basis records: {len(akshare_records)}")
             records.extend(akshare_records)
         except Exception as exc:
@@ -1141,7 +1279,7 @@ def main() -> int:
 
         try:
             log_status("Fetching Sunsirs basis pages...")
-            sunsirs_records = fetch_sunsirs_vane_records(config, today)
+            sunsirs_records = fetch_sunsirs_vane_records(config, today, refresh_warnings)
             log_status(f"Sunsirs basis records: {len(sunsirs_records)}")
             records.extend(sunsirs_records)
         except Exception as exc:
