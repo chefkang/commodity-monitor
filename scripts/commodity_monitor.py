@@ -26,6 +26,8 @@ import pandas as pd
 import requests
 from bs4 import BeautifulSoup
 
+from foshan_aluminum import collect_foshan_rows
+
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG_PATH = ROOT / "config" / "materials.json"
@@ -39,6 +41,7 @@ LATEST_JSON = DATA_DIR / "latest.json"
 NEWS_JSON = DATA_DIR / "news.json"
 DASHBOARD_DATA = DASHBOARD_DIR / "data.js"
 MANUAL_PRICE_CSV = DATA_DIR / "manual_prices.csv"
+FOSHAN_REFERENCE_CSV = DATA_DIR / "public_references" / "foshan_aluminum.csv"
 TIMEZONE = ZoneInfo("Asia/Shanghai")
 AKSHARE_TIMEOUT_SECONDS = int(os.environ.get("COMMODITY_MONITOR_AKSHARE_TIMEOUT_SECONDS", "240"))
 REFRESH_LOCK_DIR = RUNTIME_DIR / "locks" / "commodity-monitor-refresh.lock"
@@ -133,6 +136,12 @@ class PriceRecord:
     dominant_contract_price: float | None = None
     dom_basis_rate: float | None = None
     notes: str = ""
+    price_low: float | None = None
+    price_high: float | None = None
+    change_amount: float | None = None
+    tax_basis: str = ""
+    source_url: str = ""
+    observed_at: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -151,6 +160,12 @@ class PriceRecord:
             "dominant_contract_price": self.dominant_contract_price,
             "dom_basis_rate": self.dom_basis_rate,
             "notes": self.notes,
+            "price_low": self.price_low,
+            "price_high": self.price_high,
+            "change_amount": self.change_amount,
+            "tax_basis": self.tax_basis,
+            "source_url": self.source_url,
+            "observed_at": self.observed_at,
         }
 
 
@@ -241,6 +256,31 @@ def clean_float(value: Any) -> float | None:
         return number if math.isfinite(number) else None
     except ValueError:
         return None
+
+
+def clean_text(value: Any, fallback: str = "") -> str:
+    """CSV columns added later are NaN for old rows, never JSON NaN strings."""
+    if value is None:
+        return fallback
+    try:
+        if pd.isna(value):
+            return fallback
+    except (TypeError, ValueError):
+        pass
+    text = str(value).strip()
+    return text if text else fallback
+
+
+def reference_fields(row: Any, material: dict[str, Any] | None = None) -> dict[str, Any]:
+    material = material or {}
+    return {
+        "price_low": clean_float(row.get("price_low")),
+        "price_high": clean_float(row.get("price_high")),
+        "change_amount": clean_float(row.get("change_amount")),
+        "tax_basis": clean_text(row.get("tax_basis"), material.get("tax_basis", "")),
+        "source_url": clean_text(row.get("source_url"), material.get("source_url", "")),
+        "observed_at": clean_text(row.get("observed_at")),
+    }
 
 
 def parse_yyyymmdd(value: Any) -> str:
@@ -591,6 +631,36 @@ def fetch_sunsirs_vane_records(
     return records
 
 
+def fetch_foshan_aluminum_records(
+    config: dict[str, Any], today: date, reference_warnings: list[str]
+) -> list[PriceRecord]:
+    materials = [item for item in config["materials"] if item.get("provider") == "lvdingjia_nanhai"]
+    if not materials:
+        return []
+    # This provider is an independent local-market benchmark. In particular it
+    # never supplies the existing aluminum or aluminum-derived proxy records.
+    rows = collect_foshan_rows(FOSHAN_REFERENCE_CSV, today, reference_warnings)
+    records: list[PriceRecord] = []
+    for material in materials:
+        for row in rows:
+            records.append(
+                PriceRecord(
+                    date=row["date"],
+                    material_id=material["id"],
+                    material_name=material["name"],
+                    category=material["category"],
+                    price=float(row["price"]),
+                    unit=material.get("unit", "元/吨"),
+                    source=clean_text(row.get("source"), material.get("source_name", "")),
+                    provider="lvdingjia_nanhai",
+                    source_date=row["date"],
+                    notes=material.get("notes", ""),
+                    **reference_fields(row, material),
+                )
+            )
+    return records
+
+
 def load_manual_records(today: date) -> list[PriceRecord]:
     if not MANUAL_PRICE_CSV.exists():
         return []
@@ -926,14 +996,15 @@ def make_latest(config: dict[str, Any], prices: pd.DataFrame, news: list[dict[st
         latest_rows.append(
             {
                 "material_id": material_id,
-                "material_name": row.get("material_name", material.get("name", material_id)),
-                "category": row.get("category", material.get("category", "")),
+                "material_name": clean_text(row.get("material_name"), material.get("name", material_id)),
+                "category": clean_text(row.get("category"), material.get("category", "")),
                 "date": row["date"],
                 "price": round(current_price, 4),
-                "unit": row.get("unit", material.get("unit", "")),
-                "source": row.get("source", ""),
-                "provider": row.get("provider", ""),
-                "symbol": row.get("symbol", ""),
+                "unit": clean_text(row.get("unit"), material.get("unit", "")),
+                "source": clean_text(row.get("source")),
+                "provider": clean_text(row.get("provider")),
+                "symbol": clean_text(row.get("symbol")),
+                "source_date": clean_text(row.get("source_date"), row["date"]),
                 "change_1d": round(change_1d, 2) if change_1d is not None else None,
                 "change_7d": round(change_7d, 2) if change_7d is not None else None,
                 "change_30d": round(change_30d, 2) if change_30d is not None else None,
@@ -944,8 +1015,11 @@ def make_latest(config: dict[str, Any], prices: pd.DataFrame, news: list[dict[st
                 "risk_level": risk_level,
                 "trend": trend,
                 "impact_weight": material.get("impact_weight", 1),
+                "reference_only": material.get("reference_only", False),
+                "required_for_publication": material.get("required_for_publication", True),
                 "matched_news": matched_news,
-                "notes": row.get("notes", ""),
+                "notes": clean_text(row.get("notes")),
+                **reference_fields(row, material),
             }
         )
 
@@ -981,13 +1055,14 @@ def make_history(prices: pd.DataFrame, start_date: date) -> list[dict[str, Any]]
         {
             "date": row["date"],
             "material_id": row["material_id"],
-            "material_name": row["material_name"],
+            "material_name": clean_text(row.get("material_name"), row["material_id"]),
             "price": round(float(row["price"]), 4),
-            "unit": row.get("unit", ""),
-            "source": row.get("source", ""),
-            "provider": row.get("provider", ""),
-            "source_date": row.get("source_date", row["date"]),
-            "notes": row.get("notes", ""),
+            "unit": clean_text(row.get("unit")),
+            "source": clean_text(row.get("source")),
+            "provider": clean_text(row.get("provider")),
+            "source_date": clean_text(row.get("source_date"), row["date"]),
+            "notes": clean_text(row.get("notes")),
+            **reference_fields(row),
         }
         for _, row in df.iterrows()
     ]
@@ -997,7 +1072,8 @@ def make_index_history(history: list[dict[str, Any]], latest: list[dict[str, Any
     weights = {item["material_id"]: float(item.get("impact_weight", 1)) for item in latest}
     by_material: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for row in history:
-        by_material[row["material_id"]].append(row)
+        if weights.get(row["material_id"], 1.0) > 0:
+            by_material[row["material_id"]].append(row)
 
     base_prices: dict[str, float] = {}
     for material_id, rows in by_material.items():
@@ -1012,6 +1088,8 @@ def make_index_history(history: list[dict[str, Any]], latest: list[dict[str, Any
         if not base:
             continue
         weight = weights.get(material_id, 1.0)
+        if weight <= 0:
+            continue
         by_date[row["date"]].append((float(row["price"]) / base * 100, weight))
 
     result = []
@@ -1231,14 +1309,15 @@ def write_dashboard_data(
         "sources": [
             "AKShare 期货现货与基差接口",
             "生意社商品基准价公开页面",
+            "大沥铝材网·南海灵通（含票）公开参考 https://www.lvdingjia.com/price/nanhai1/",
             "上游价格代理指标",
             "Google News RSS",
             "供应商人工报价文件 data/manual_prices.csv",
         ],
     }
-    LATEST_JSON.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    LATEST_JSON.write_text(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
     js = "window.COMMODITY_MONITOR_DATA = "
-    js += json.dumps(payload, ensure_ascii=False, indent=2)
+    js += json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False)
     js += ";\n"
     DASHBOARD_DATA.write_text(js, encoding="utf-8")
 
@@ -1266,6 +1345,7 @@ def main() -> int:
         log_status(f"Refreshing commodity data: {start.isoformat()} to {today.isoformat()}")
         records: list[PriceRecord] = []
         refresh_warnings: list[str] = []
+        reference_warnings: list[str] = []
 
         try:
             log_status("Fetching AKShare basis data...")
@@ -1285,6 +1365,17 @@ def main() -> int:
         except Exception as exc:
             warning = f"Sunsirs basis fetch failed: {type(exc).__name__}: {exc}"
             refresh_warnings.append(warning)
+            log_status(warning, stream=sys.stderr)
+
+        try:
+            log_status("Fetching independent Foshan/Nanhai aluminum reference...")
+            foshan_records = fetch_foshan_aluminum_records(config, today, reference_warnings)
+            log_status(f"Foshan aluminum reference records: {len(foshan_records)}")
+            records.extend(foshan_records)
+        except Exception as exc:
+            # Optional source diagnostics must not request a full-site repair.
+            warning = f"佛山铝价公开参考获取失败，保留原有真实交易日：{type(exc).__name__}: {exc}"
+            reference_warnings.append(warning)
             log_status(warning, stream=sys.stderr)
 
         manual_records = load_manual_records(today)
@@ -1335,6 +1426,8 @@ def main() -> int:
         index_history = make_index_history(history, latest)
         if refresh_warnings:
             summary["refresh_warnings"] = refresh_warnings
+        if reference_warnings:
+            summary["reference_warnings"] = reference_warnings
         brief = make_brief(config, latest, summary, news)
         brief_path = write_brief_markdown(brief)
         summary["history_start_date"] = start.isoformat()

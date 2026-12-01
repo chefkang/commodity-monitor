@@ -13,6 +13,66 @@ def payload(day="2026-11-30", generated="2026-12-01T10:00:00+08:00"):
 
 
 class PublicMarketGateTests(unittest.TestCase):
+    def test_new_optional_reference_may_await_first_verified_quote(self):
+        result = verify_payload(payload(), payload(), {"copper", "abs"}, optional_ids={"foshan_aluminum"})
+        self.assertEqual(result["materials"], 2)
+        self.assertEqual(result["optional_missing"], ["foshan_aluminum"])
+        self.assertTrue(any("foshan_aluminum" in warning for warning in result["warnings"]))
+
+    def test_new_optional_reference_can_publish_first_verified_quote(self):
+        candidate = payload()
+        candidate["latest"].append({
+            "material_id": "foshan_aluminum", "date": "2026-12-01",
+            "price": 20770, "unit": "元/吨", "provider": "public_reference",
+        })
+        result = verify_payload(candidate, payload(), {"copper", "abs"}, optional_ids={"foshan_aluminum"})
+        self.assertEqual(result["materials"], 3)
+        self.assertEqual(result["optional_missing"], [])
+        self.assertEqual(result["warnings"], [])
+
+    def test_previously_published_optional_reference_cannot_disappear(self):
+        previous = payload()
+        previous["latest"].append({
+            "material_id": "foshan_aluminum", "date": "2026-12-01",
+            "price": 20770, "unit": "元/吨", "provider": "public_reference",
+        })
+        with self.assertRaisesRegex(ValueError, "foshan_aluminum"):
+            verify_payload(payload(), previous, {"copper", "abs"}, optional_ids={"foshan_aluminum"})
+
+    def test_previously_published_optional_reference_cannot_roll_back(self):
+        previous = payload()
+        previous["latest"].append({
+            "material_id": "foshan_aluminum", "date": "2026-12-01",
+            "price": 20770, "unit": "元/吨", "provider": "public_reference",
+        })
+        candidate = payload(generated="2026-12-01T10:15:00+08:00")
+        candidate["latest"].append({**previous["latest"][-1], "date": "2026-11-30"})
+        with self.assertRaisesRegex(ValueError, "foshan_aluminum"):
+            verify_payload(candidate, previous, {"copper", "abs"}, optional_ids={"foshan_aluminum"})
+
+    def test_removed_config_cannot_remove_a_previously_published_material(self):
+        candidate = payload()
+        candidate["latest"].pop()
+        with self.assertRaisesRegex(ValueError, "abs"):
+            verify_payload(candidate, payload(), {"copper"})
+
+    def test_removed_config_cannot_bypass_date_or_unit_checks(self):
+        for key, value in (("date", "2026-11-29"), ("unit", "美元/吨")):
+            candidate = payload()
+            candidate["latest"][0][key] = value
+            with self.subTest(field=key), self.assertRaisesRegex(ValueError, "copper"):
+                verify_payload(candidate, payload(), {"abs"})
+
+    def test_optional_reference_still_requires_valid_price_and_true_date(self):
+        for key, value in (("price", 0), ("price", float("nan")), ("date", "2026-02-30")):
+            candidate = payload()
+            candidate["latest"].append({
+                "material_id": "foshan_aluminum", "date": "2026-12-01",
+                "price": 20770, "unit": "元/吨", "provider": "public_reference", key: value,
+            })
+            with self.subTest(field=key, value=value), self.assertRaisesRegex(ValueError, "foshan_aluminum"):
+                verify_payload(candidate, payload(), {"copper", "abs"}, optional_ids={"foshan_aluminum"})
+
     def test_later_build_cannot_roll_copper_back(self):
         with self.assertRaisesRegex(ValueError, "copper"):
             verify_payload(payload("2026-11-25", "2026-12-01T10:09:00+08:00"), payload(), {"copper", "abs"})

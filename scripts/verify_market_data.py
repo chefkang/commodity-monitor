@@ -37,13 +37,23 @@ def price_rows(payload: dict) -> dict:
     return result
 
 
-def verify_payload(candidate: dict, previous: dict, expected_ids: set[str]) -> dict:
+def verify_payload(
+    candidate: dict,
+    previous: dict,
+    expected_ids: set[str],
+    *,
+    optional_ids: set[str] | None = None,
+) -> dict:
     current = price_rows(candidate)
     baseline = price_rows(previous)
-    missing = sorted(expected_ids - current.keys())
+    # An optional benchmark may await its first verified observation. Once it
+    # has been published, neither removing its config nor marking it optional
+    # may bypass the existing missing/date/unit regression protections.
+    required_ids = set(expected_ids) | baseline.keys()
+    missing = sorted(required_ids - current.keys())
     regressed = []
     advanced = []
-    for material_id in sorted(expected_ids & baseline.keys() & current.keys()):
+    for material_id in sorted(baseline.keys() & current.keys()):
         current_day, current_unit = current[material_id]
         previous_day, previous_unit = baseline[material_id]
         if current_day < previous_day:
@@ -54,7 +64,17 @@ def verify_payload(candidate: dict, previous: dict, expected_ids: set[str]) -> d
             advanced.append(material_id)
     if missing or regressed:
         raise ValueError(f"Public market regression; missing={missing}; older={regressed}")
-    return {"materials": len(current), "advanced": advanced, "regressed": 0}
+    optional_missing = sorted(set(optional_ids or ()) - required_ids - current.keys())
+    return {
+        "materials": len(current),
+        "advanced": advanced,
+        "regressed": 0,
+        "optional_missing": optional_missing,
+        "warnings": [
+            f"Optional market reference has no verified quote yet: {material_id}"
+            for material_id in optional_missing
+        ],
+    }
 
 
 def parse_public_payload(text: str) -> dict:
@@ -70,10 +90,20 @@ def main() -> int:
     args = parser.parse_args()
     candidate = json.loads((ROOT / "data/latest.json").read_text(encoding="utf-8"))
     config = json.loads((ROOT / "config/materials.json").read_text(encoding="utf-8"))
-    expected = {item["id"] for item in config["materials"] if item.get("provider") != "manual"}
+    public_materials = [item for item in config["materials"] if item.get("provider") != "manual"]
+    expected = {
+        item["id"] for item in public_materials
+        if item.get("required_for_publication", True) is not False
+    }
+    optional = {
+        item["id"] for item in public_materials
+        if item.get("required_for_publication", True) is False
+    }
     response = requests.get(args.previous_url, params={"verify": str(time.time_ns())}, timeout=30)
     response.raise_for_status()
-    result = verify_payload(candidate, parse_public_payload(response.text), expected)
+    result = verify_payload(candidate, parse_public_payload(response.text), expected, optional_ids=optional)
+    for warning in result["warnings"]:
+        print("Public market validation WARNING: " + warning)
     print("Public market validation OK: " + json.dumps(result, ensure_ascii=False))
     return 0
 

@@ -80,12 +80,11 @@
   }
 
   function refreshWarnings() {
-    if (!data.summary || !Array.isArray(data.summary.refresh_warnings)) {
-      return [];
-    }
-    return data.summary.refresh_warnings.filter((warning) =>
-      String(warning || "").trim(),
-    );
+    const summary = data.summary || {};
+    return [
+      ...(Array.isArray(summary.refresh_warnings) ? summary.refresh_warnings : []),
+      ...(Array.isArray(summary.reference_warnings) ? summary.reference_warnings : []),
+    ].filter((warning) => String(warning || "").trim());
   }
 
   function formatDateTime(value) {
@@ -93,6 +92,7 @@
     const date = new Date(value);
     if (Number.isNaN(date.getTime())) return value;
     return date.toLocaleString("zh-CN", {
+      timeZone: "Asia/Shanghai",
       month: "2-digit",
       day: "2-digit",
       hour: "2-digit",
@@ -713,6 +713,14 @@
   }
 
   function basisInfo(item) {
+    if (item && item.provider === "lvdingjia_nanhai") {
+      return {
+        cls: "real",
+        label: "南海灵通·含票",
+        hint: "佛山南海铝锭公开均价，含票口径",
+        source: item.source || "大沥铝材网·南海灵通（含票）",
+      };
+    }
     const provider = item && item.provider;
     if (provider === "derived_from") {
       return {
@@ -1597,6 +1605,12 @@
           "数据来源",
           "来源日期",
           "备注",
+          "最低价",
+          "最高价",
+          "票据口径",
+          "网站报价变动（元/吨）",
+          "来源网页",
+          "网页核验时间",
         ],
       ];
       rows.forEach((row, index) => {
@@ -1618,6 +1632,12 @@
           row.source || basis.source || "",
           row.source_date || row.date || "",
           row.notes || "",
+          row.price_low ?? "",
+          row.price_high ?? "",
+          row.tax_basis || "",
+          row.change_amount ?? "",
+          row.source_url || "",
+          row.observed_at || "",
         ]);
       });
       const styles = {};
@@ -2057,6 +2077,16 @@
     }
   }
 
+  function aluminumSourceFacts(item) {
+    if (!item || item.provider !== "lvdingjia_nanhai") return "";
+    const value = (v) => v !== null && v !== undefined && Number.isFinite(Number(v));
+    const low = value(item.price_low) ? formatNumber(item.price_low, 2) : "—";
+    const high = value(item.price_high) ? formatNumber(item.price_high, 2) : "—";
+    const delta = value(item.change_amount) ? `${Number(item.change_amount) > 0 ? "+" : ""}${formatNumber(item.change_amount, 2)} 元/吨` : "暂无可比记录";
+    const href = safeNewsLink(item.source_url);
+    return `<div><dt>地区与口径</dt><dd>佛山南海 · 南海灵通铝锭 · ${escapeHtml(item.tax_basis || "含票")}</dd></div><div><dt>报价区间</dt><dd>${low}—${high} 元/吨</dd></div><div><dt>网站报价变动</dt><dd>${delta}</dd></div>${href ? `<div><dt>来源原文</dt><dd><a href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">查看大沥铝材网报价</a></dd></div>` : ""}${item.observed_at ? `<div><dt>网页核验时间</dt><dd>${escapeHtml(formatDateTime(item.observed_at))}</dd></div>` : ""}`;
+  }
+
   function openMaterialDetail(materialId, trigger) {
     const item = latestById.get(materialId);
     const dialog = el("detailDialog");
@@ -2118,7 +2148,7 @@
       <section class="detail-hero"><div><span>${basis.cls === "proxy" ? "最新代理指标" : "最新价格"}</span><strong>${escapeHtml(priceLine(item))}</strong></div><div><span>涨价概率 · 模型估算</span><strong class="${riskClass(item)}">${escapeHtml(item.up_probability ?? "—")}%</strong><small>${escapeHtml(item.risk_level || "观察")} · ${escapeHtml(item.trend || "持续观察")}</small></div></section>
       <section class="detail-section"><h3>价格变化与风险依据</h3><div class="detail-metrics">${metrics.map(([label, value]) => `<div><span>${label}</span><strong>${pct(value)}</strong></div>`).join("")}</div><p class="detail-evidence">${escapeHtml(evidence ? `${evidence}。请结合不同周期的方向核对报价。` : "当前缺少可比较的区间变化，请先核实历史覆盖。")}</p><p class="detail-muted">30日波动率 ${formatNumber(item.volatility_30d)}%${item.future_premium_pct !== null && item.future_premium_pct !== undefined ? ` · 期现升贴水 ${escapeHtml(plainPct(item.future_premium_pct))}` : ""}</p><p class="detail-muted">模型参考了价格趋势、波动与匹配新闻，未作统计概率校准；这里展示输入依据，不代表确定的未来涨幅。</p></section>
       <section class="detail-section"><h3>采购跟进建议</h3><ol>${actions.map((action) => `<li>${escapeHtml(action)}</li>`).join("")}</ol><p class="detail-caution">这是跟进建议，不是采购订单。公开行情不能替代实际规格、用量与供应商报价核验。</p></section>
-      <section class="detail-section"><h3>数据口径与覆盖</h3><dl class="detail-facts"><div><dt>行情来源</dt><dd>${escapeHtml(basis.source)}</dd></div><div><dt>价格口径</dt><dd>${escapeHtml(basis.label)} · ${escapeHtml(basis.hint)}</dd></div><div><dt>历史覆盖</dt><dd>${escapeHtml(coverageText)}</dd></div></dl>${basis.cls === "proxy" ? '<p class="detail-caution">此值反映上游原料趋势，不是该部件或材料的直接成交报价。</p>' : ""}<p class="detail-muted">${escapeHtml(notes)}</p></section>
+      <section class="detail-section"><h3>数据口径与覆盖</h3><dl class="detail-facts"><div><dt>行情来源</dt><dd>${escapeHtml(basis.source)}</dd></div><div><dt>价格口径</dt><dd>${escapeHtml(basis.label)} · ${escapeHtml(basis.hint)}</dd></div><div><dt>历史覆盖</dt><dd>${escapeHtml(coverageText)}</dd></div>${aluminumSourceFacts(item)}</dl>${basis.cls === "proxy" ? '<p class="detail-caution">此值反映上游原料趋势，不是该部件或材料的直接成交报价。</p>' : ""}<p class="detail-muted">${escapeHtml(notes)}</p></section>
       <section class="detail-section"><h3>关联的产品大类</h3><div class="detail-buckets">${buckets.length ? buckets.map((bucket) => `<article><strong>${escapeHtml(bucket.name)}</strong><p>${escapeHtml(bucket.boss_focus || "维持日度跟踪。")}</p></article>`).join("") : '<p class="detail-muted">暂无产品大类关联。</p>'}</div></section>
       <section class="detail-section"><h3>匹配的产业新闻 <small>${matchedNews.length}条</small></h3>${
         matchedNews.length
@@ -2512,13 +2542,14 @@
         const items = bucket.materials
           .map((materialId) => latestById.get(materialId))
           .filter(Boolean);
-        const avgRisk = items.length
-          ? items.reduce(
+        const evaluatedItems = items.filter((item) => !item.reference_only);
+        const avgRisk = evaluatedItems.length
+          ? evaluatedItems.reduce(
               (sum, item) => sum + Number(item.up_probability || 0),
               0,
-            ) / items.length
+            ) / evaluatedItems.length
           : 0;
-        const top = items
+        const top = evaluatedItems
           .slice()
           .sort((a, b) => (b.up_probability || 0) - (a.up_probability || 0))[0];
         const chips = items

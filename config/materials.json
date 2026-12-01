@@ -58,6 +58,7 @@
       "materials": [
         "copper",
         "aluminum",
+        "foshan_aluminum",
         "pump_aluminum_proxy",
         "steel_hc",
         "iron_ore",
@@ -130,6 +131,25 @@
         "aluminum",
         "bauxite",
         "alumina"
+      ]
+    },
+    {
+      "id": "foshan_aluminum",
+      "name": "佛山铝价·南海灵通（含票）",
+      "category": "结构金属/铝材",
+      "unit": "元/吨",
+      "impact_weight": 0,
+      "reference_only": true,
+      "required_for_publication": false,
+      "provider": "lvdingjia_nanhai",
+      "source_name": "大沥铝材网·南海灵通（含票）",
+      "source_url": "https://www.lvdingjia.com/price/nanhai1/",
+      "tax_basis": "含票",
+      "notes": "独立佛山地区含票铝锭公开基准，供供应商调价依据核对；不替代原铝价，不参与采购压力评分或综合成本指数，不代表加工件到厂报价。",
+      "keywords": [
+        "铝",
+        "南海灵通",
+        "佛山铝锭"
       ]
     },
     {

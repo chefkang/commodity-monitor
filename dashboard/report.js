@@ -61,12 +61,11 @@
   }
 
   function refreshWarnings() {
-    if (!data.summary || !Array.isArray(data.summary.refresh_warnings)) {
-      return [];
-    }
-    return data.summary.refresh_warnings.filter((warning) =>
-      String(warning || "").trim(),
-    );
+    const summary = data.summary || {};
+    return [
+      ...(Array.isArray(summary.refresh_warnings) ? summary.refresh_warnings : []),
+      ...(Array.isArray(summary.reference_warnings) ? summary.reference_warnings : []),
+    ].filter((warning) => String(warning || "").trim());
   }
 
   function dateText(value) {
@@ -976,6 +975,14 @@
   let toastTimer;
 
   function basisInfo(item) {
+    if (item && item.provider === "lvdingjia_nanhai") {
+      return {
+        cls: "real",
+        label: "南海灵通·含票",
+        hint: "佛山南海铝锭公开均价，含票口径",
+        source: item.source || "大沥铝材网·南海灵通（含票）",
+      };
+    }
     if (item && item.provider === "derived_from")
       return {
         cls: "proxy",
@@ -1264,13 +1271,14 @@
           const items = (bucket.materials || [])
             .map((id) => byId.get(id))
             .filter(Boolean);
-          const avg = items.length
-            ? items.reduce(
+          const evaluatedItems = items.filter((item) => !item.reference_only);
+          const avg = evaluatedItems.length
+            ? evaluatedItems.reduce(
                 (sum, item) => sum + Number(item.up_probability || 0),
                 0,
-              ) / items.length
+              ) / evaluatedItems.length
             : null;
-          const top = items
+          const top = evaluatedItems
             .slice()
             .sort(
               (a, b) =>
@@ -1379,6 +1387,16 @@
     });
   }
 
+  function aluminumSourceFacts(item) {
+    if (!item || item.provider !== "lvdingjia_nanhai") return "";
+    const value = (v) => v !== null && v !== undefined && Number.isFinite(Number(v));
+    const low = value(item.price_low) ? num(item.price_low, 2) : "—";
+    const high = value(item.price_high) ? num(item.price_high, 2) : "—";
+    const delta = value(item.change_amount) ? `${Number(item.change_amount) > 0 ? "+" : ""}${num(item.change_amount, 2)} 元/吨` : "暂无可比记录";
+    const href = safeNewsLink(item.source_url);
+    return `<div><dt>地区与口径</dt><dd>佛山南海 · 南海灵通铝锭 · ${escapeHtml(item.tax_basis || "含票")}</dd></div><div><dt>报价区间</dt><dd>${low}—${high} 元/吨</dd></div><div><dt>网站报价变动</dt><dd>${delta}</dd></div>${href ? `<div><dt>来源原文</dt><dd><a href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">查看大沥铝材网报价</a></dd></div>` : ""}${item.observed_at ? `<div><dt>网页核验时间</dt><dd>${escapeHtml(dateText(item.observed_at))}</dd></div>` : ""}`;
+  }
+
   function openMaterialDetail(materialId, trigger) {
     const item = byId.get(materialId),
       dialog = el("briefDetailDialog"),
@@ -1420,7 +1438,7 @@
             "供应商如提出调价，核验原料变化与传导依据",
             "结合实际需求安排采购，不因单一指标直接下单",
           ];
-    body.innerHTML = `<div class="detail-meta">${basisBadge(item)}<span>${escapeHtml(item.category || "")}</span><span>交易日 ${escapeHtml(item.date || "待确认")}</span></div><section class="detail-hero"><div><span>${basis.cls === "proxy" ? "最新代理指标" : "最新价格"}</span><strong>${num(item.price, 2)} ${escapeHtml(item.unit || "")}</strong></div><div><span>涨价概率 · 模型估算</span><strong class="${riskClass(item)}">${escapeHtml(item.up_probability ?? "—")}%</strong><small>${escapeHtml(item.risk_level || "观察")} · ${escapeHtml(item.trend || "持续观察")}</small></div></section><section class="detail-section"><h3>价格变化与关注依据</h3><div class="detail-metrics">${metrics.map(([label, value]) => `<div><span>${label}</span><strong>${pct(value)}</strong></div>`).join("")}</div><p class="detail-evidence">${escapeHtml(evidence ? `${evidence}。请结合不同周期方向核对报价。` : "暂无可比区间变化，请先核实历史覆盖。")}</p><p class="detail-muted">30日波动率 ${finite(item.volatility_30d) ? `${num(item.volatility_30d, 2)}%` : "暂无记录"}${finite(item.future_premium_pct) ? ` · 期现升贴水 ${plainPct(item.future_premium_pct)}` : ""}</p><p class="detail-muted">涨价概率是综合趋势、波动与新闻的模型提示，不等于实际涨价结果或未来涨幅。</p></section><section class="detail-section"><h3>采购跟进建议</h3><ol>${actions.map((action) => `<li>${escapeHtml(action)}</li>`).join("")}</ol><p class="detail-caution">需结合实际规格、需求和供应商报价核验；此处不生成采购订单。</p></section><section class="detail-section"><h3>来源、口径与覆盖</h3><dl class="detail-facts"><div><dt>行情来源</dt><dd>${escapeHtml(basis.source)}</dd></div><div><dt>价格口径</dt><dd>${escapeHtml(basis.label)} · ${escapeHtml(basis.hint)}</dd></div><div><dt>历史覆盖</dt><dd>${coverage ? `${escapeHtml(coverage.first_date || "—")} 至 ${escapeHtml(coverage.last_date || "—")} · ${escapeHtml(coverage.count ?? "—")}条可验证记录` : "暂无历史覆盖说明"}</dd></div></dl>${basis.cls === "proxy" ? '<p class="detail-caution">代理指标只能提示上游传导方向，不能当作该材料或部件的直接成交报价。</p>' : ""}<p class="detail-muted">${escapeHtml(item.notes && item.notes !== "NaN" ? item.notes : "暂无额外口径备注。")}</p></section><section class="detail-section"><h3>关联产品大类</h3><div class="detail-buckets">${buckets.length ? buckets.map((bucket) => `<article><strong>${escapeHtml(bucket.name)}</strong><p>${escapeHtml(bucket.boss_focus || "维持日度跟踪。")}</p></article>`).join("") : '<p class="detail-muted">暂无已配置的产品关联。</p>'}</div></section><section class="detail-section"><h3>匹配新闻 <small>${news.length}条</small></h3>${
+    body.innerHTML = `<div class="detail-meta">${basisBadge(item)}<span>${escapeHtml(item.category || "")}</span><span>交易日 ${escapeHtml(item.date || "待确认")}</span></div><section class="detail-hero"><div><span>${basis.cls === "proxy" ? "最新代理指标" : "最新价格"}</span><strong>${num(item.price, 2)} ${escapeHtml(item.unit || "")}</strong></div><div><span>涨价概率 · 模型估算</span><strong class="${riskClass(item)}">${escapeHtml(item.up_probability ?? "—")}%</strong><small>${escapeHtml(item.risk_level || "观察")} · ${escapeHtml(item.trend || "持续观察")}</small></div></section><section class="detail-section"><h3>价格变化与关注依据</h3><div class="detail-metrics">${metrics.map(([label, value]) => `<div><span>${label}</span><strong>${pct(value)}</strong></div>`).join("")}</div><p class="detail-evidence">${escapeHtml(evidence ? `${evidence}。请结合不同周期方向核对报价。` : "暂无可比区间变化，请先核实历史覆盖。")}</p><p class="detail-muted">30日波动率 ${finite(item.volatility_30d) ? `${num(item.volatility_30d, 2)}%` : "暂无记录"}${finite(item.future_premium_pct) ? ` · 期现升贴水 ${plainPct(item.future_premium_pct)}` : ""}</p><p class="detail-muted">涨价概率是综合趋势、波动与新闻的模型提示，不等于实际涨价结果或未来涨幅。</p></section><section class="detail-section"><h3>采购跟进建议</h3><ol>${actions.map((action) => `<li>${escapeHtml(action)}</li>`).join("")}</ol><p class="detail-caution">需结合实际规格、需求和供应商报价核验；此处不生成采购订单。</p></section><section class="detail-section"><h3>来源、口径与覆盖</h3><dl class="detail-facts"><div><dt>行情来源</dt><dd>${escapeHtml(basis.source)}</dd></div><div><dt>价格口径</dt><dd>${escapeHtml(basis.label)} · ${escapeHtml(basis.hint)}</dd></div><div><dt>历史覆盖</dt><dd>${coverage ? `${escapeHtml(coverage.first_date || "—")} 至 ${escapeHtml(coverage.last_date || "—")} · ${escapeHtml(coverage.count ?? "—")}条可验证记录` : "暂无历史覆盖说明"}</dd></div>${aluminumSourceFacts(item)}</dl>${basis.cls === "proxy" ? '<p class="detail-caution">代理指标只能提示上游传导方向，不能当作该材料或部件的直接成交报价。</p>' : ""}<p class="detail-muted">${escapeHtml(item.notes && item.notes !== "NaN" ? item.notes : "暂无额外口径备注。")}</p></section><section class="detail-section"><h3>关联产品大类</h3><div class="detail-buckets">${buckets.length ? buckets.map((bucket) => `<article><strong>${escapeHtml(bucket.name)}</strong><p>${escapeHtml(bucket.boss_focus || "维持日度跟踪。")}</p></article>`).join("") : '<p class="detail-muted">暂无已配置的产品关联。</p>'}</div></section><section class="detail-section"><h3>匹配新闻 <small>${news.length}条</small></h3>${
       news.length
         ? news
             .map((item) => {
