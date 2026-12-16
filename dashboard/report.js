@@ -65,6 +65,7 @@
     return [
       ...(Array.isArray(summary.refresh_warnings) ? summary.refresh_warnings : []),
       ...(Array.isArray(summary.reference_warnings) ? summary.reference_warnings : []),
+      ...(Array.isArray(summary.quality_warnings) ? summary.quality_warnings : []),
     ].filter((warning) => String(warning || "").trim());
   }
 
@@ -106,7 +107,7 @@
               if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return;
               var parsed = Date.parse(date + "T00:00:00Z");
               if (!Number.isFinite(parsed) || new Date(parsed).toISOString().slice(0, 10) !== date) return;
-              if (row.price === null || row.price === undefined || !Number.isFinite(Number(row.price))) return;
+              if (row.price === null || row.price === undefined || !Number.isFinite(Number(row.price)) || Number(row.price) <= 0) return;
               dates[row.material_id] = date;
             });
             return dates;
@@ -119,6 +120,30 @@
             var id = ids[i];
             if (!candidateDates[id] || candidateDates[id] < baseDates[id]) return false;
             if (candidateDates[id] > baseDates[id]) hasNewerDate = true;
+          }
+          // Only trim dates outside the moving window. A rebuild with a few
+          // recent rows must not win over a complete price history.
+          if (Number(basePayload?.quality_version || 0) > Number(candidatePayload?.quality_version || 0)) return false;
+          var original = Array.isArray(basePayload?.history) ? basePayload.history : [];
+          if (original.length) {
+            var incoming = Array.isArray(candidatePayload?.history) ? candidatePayload.history : [];
+            var last = Object.values(candidateDates).sort().pop();
+            if (!incoming.length || !last) return false;
+            var built = parseGeneratedAtMs(candidatePayload);
+            var anchor = built === null ? last : new Date(built + 8 * 3600000).toISOString().slice(0, 10);
+            var cutoff = new Date(Date.parse(anchor + "T00:00:00Z") - 180 * 86400000).toISOString().slice(0, 10);
+            var declared = candidatePayload.summary?.history_start_date;
+            if (declared && declared < cutoff) cutoff = declared;
+            var observed = new Set();
+            incoming.forEach(function (row) {
+              if (row && row.material_id && row.date && row.provider !== "manual" &&
+                  Number.isFinite(Number(row.price)) && Number(row.price) > 0)
+                observed.add(row.material_id + ":" + row.date);
+            });
+            if (original.some(function (row) {
+              return row && row.material_id && row.provider !== "manual" && row.date >= cutoff &&
+                Number(row.price) > 0 && !observed.has(row.material_id + ":" + row.date);
+            })) return false;
           }
           if (hasNewerDate || (!ids.length && Object.keys(candidateDates).length)) return true;
           var baseGeneratedAt = parseGeneratedAtMs(basePayload);
@@ -673,7 +698,80 @@
     return `<span class="${cls}">${sign}${n.toFixed(2)}%</span>`;
   }
 
+  function independent(item) {
+    return item.provider !== "derived_from" && item.provider !== "manual" && !item.source_material_id;
+  }
+
+  function snapshotDay() {
+    const stamp = Date.parse(data.generated_at);
+    return data.summary.as_of_date || (Number.isFinite(stamp)
+      ? new Date(stamp + 8 * 3600000).toISOString().slice(0, 10)
+      : "");
+  }
+
+  function currentSource(item) {
+    const day = snapshotDay();
+    return !!day && independent(item) && item.date === day && (!item.source_date || item.source_date === day);
+  }
+
+  function dayMove(item) {
+    return currentSource(item) && finite(item.change_1d)
+      ? Number(item.change_1d) : 0;
+  }
+
+  function riskValue(item) {
+    // Explicit null in the audited schema must not fall back to a legacy score.
+    return "risk_score" in item ? item.risk_score : item.up_probability;
+  }
+
+  function scored(item) {
+    return item.risk_level !== "待核" && finite(riskValue(item));
+  }
+
+  function scoreLabel(item) {
+    return scored(item) ? String(Number(riskValue(item))) + " 分" : "待核";
+  }
+
+  function highRisk(item) {
+    return independent(item) && scored(item) && item.risk_level === "高";
+  }
+
+  function relativeBasis(item) {
+    const periods = [["1d", "前次"], ["7d", "7日"], ["30d", "30日"], ["90d", "90日"]];
+    const detail = periods.map(([key, label]) => {
+      const date = item.base_dates?.[key];
+      const value = item.base_prices?.[key];
+      const display = date && finite(value)
+        ? date + " · " + Number(value).toLocaleString("zh-CN", { maximumFractionDigits: 4 }) + " " + (item.unit || "")
+        : "缺基期，暂停计算";
+      return "<div><dt>" + label + "基期</dt><dd>" + escapeHtml(display) + "</dd></div>";
+    });
+    const notice = item.risk_note || (!scored(item) ? "可比记录不足，暂停评分。" : "");
+    return (notice ? '<p class="detail-caution">' + escapeHtml(notice) + "</p>" : "") +
+      (item.base_dates ? '<dl class="detail-facts">' + detail.join("") + "</dl>" : "");
+  }
+
+  function indexCoverageText() {
+    const coverage = data.summary.index_coverage_pct;
+    const complete = (data.index_history || []).filter((row) => row.date && finite(row.value))
+      .sort((a, b) => a.date.localeCompare(b.date));
+    const last = complete.length ? complete[complete.length - 1].date : "";
+    const prefix = finite(coverage)
+      ? snapshotDay() + " 实报权重 " + Number(coverage).toFixed(1) + "%。" : "";
+    return prefix + (last ? "最近完整指数日 " + last + "，仅比较完整报价日。" : "报价尚未齐全，暂不展示指数。");
+  }
+
+  function coverageLine() {
+    const available = data.latest.filter(independent);
+    const current = available.filter(currentSource);
+    return snapshotDay() + " 独立行情已更新 " + current.length + "/" + available.length +
+      "，上涨 " + current.filter((item) => dayMove(item) > 0).length +
+      " 项，下跌 " + current.filter((item) => dayMove(item) < 0).length +
+      " 项。未更新和派生条目不计入当日涨跌。";
+  }
+
   function riskClass(item) {
+    if (!scored(item)) return "neutral";
     if (item.risk_level === "高") return "high";
     if (item.risk_level === "中偏高") return "medium";
     if (item.risk_level === "观察") return "watch";
@@ -787,8 +885,8 @@
     );
     el("tracked").textContent =
       data.summary.tracked_count ?? data.latest.length;
-    el("rising").textContent = data.summary.rising_count ?? 0;
-    el("highRisk").textContent = data.summary.high_risk_count ?? 0;
+    el("rising").textContent = data.latest.filter((item) => dayMove(item) > 0).length;
+    el("highRisk").textContent = data.latest.filter(highRisk).length;
     el("newsRisk").textContent = data.summary.news_risk_count ?? 0;
   }
 
@@ -883,10 +981,7 @@
     }
 
     backgroundDataCheckInFlight = true;
-    const baselinePayload = {
-      generated_at: data.generated_at,
-      latest: Array.isArray(data.latest) ? data.latest : [],
-    };
+    const baselinePayload = data; // Retain history and quality version for the background check.
 
     const restoreCurrentPayload = () => {
       window.COMMODITY_MONITOR_DATA = data;
@@ -1034,9 +1129,9 @@
 
   function priorityRows() {
     return data.latest
-      .slice()
+      .filter((item) => independent(item) && scored(item))
       .sort(
-        (a, b) => Number(b.up_probability || 0) - Number(a.up_probability || 0),
+        (a, b) => Number(riskValue(b) || 0) - Number(riskValue(a) || 0),
       );
   }
 
@@ -1085,7 +1180,7 @@
     setText("briefHeadline", headline);
     setText(
       "briefLead",
-      `跟踪 ${data.summary.tracked_count ?? data.latest.length} 个价格与指标；${data.summary.rising_count ?? 0} 项较上一有效记录上涨，${data.summary.high_risk_count ?? 0} 项涨价概率达到预警线。`,
+      coverageLine() + " 独立高风险 " + data.latest.filter(highRisk).length + " 项。",
     );
     const primary = el("briefPrimaryAction");
     if (primary) {
@@ -1095,28 +1190,28 @@
         : "暂无可查看的原料";
     }
     const risers = data.latest
-      .filter((item) => finite(item.change_1d) && Number(item.change_1d) > 0)
+      .filter((item) => dayMove(item) > 0)
       .sort((a, b) => Number(b.change_1d) - Number(a.change_1d))
       .slice(0, 3);
     const fallers = data.latest
-      .filter((item) => finite(item.change_1d) && Number(item.change_1d) < 0)
+      .filter((item) => dayMove(item) < 0)
       .sort((a, b) => Number(a.change_1d) - Number(b.change_1d))
       .slice(0, 3);
     const groups = [
       {
         title: "全局优先关注",
         rows: priorityRows().slice(0, 3),
-        value: (item) => `涨价概率 ${item.up_probability ?? "—"}%（模型估算）`,
+        value: (item) => `上涨风险分 ${scoreLabel(item)}（满分100）`,
         empty: "暂无可比较的原料",
       },
       {
-        title: "今日上涨靠前",
+        title: "当日独立上涨靠前",
         rows: risers,
         value: (item) => `较上一有效记录 ${plainPct(item.change_1d)}`,
         empty: "本次没有上涨记录",
       },
       {
-        title: "今日回落靠前",
+        title: "当日独立回落靠前",
         rows: fallers,
         value: (item) => `较上一有效记录 ${plainPct(item.change_1d)}`,
         empty: "本次没有下跌记录",
@@ -1154,14 +1249,14 @@
     const target = el("priorityList");
     if (!target) return;
     const labels =
-      '<div class="brief-priority-labels" aria-hidden="true"><span>原料 / 口径</span><span>最新价格</span><span>30日变化</span><span>涨价概率</span><span></span></div>';
+      '<div class="brief-priority-labels" aria-hidden="true"><span>原料 / 口径</span><span>最新价格</span><span>30日变化</span><span>上涨风险分</span><span></span></div>';
     target.innerHTML =
       labels +
       (priorityRows()
         .slice(0, 3)
         .map(
           (item) =>
-            `<button type="button" class="brief-priority-item ${riskClass(item)}" data-brief-material="${escapeHtml(item.material_id)}" aria-label="查看${escapeHtml(item.material_name)}原料详情"><span class="brief-priority-head"><strong>${escapeHtml(item.material_name)}</strong><small>${escapeHtml(basisInfo(item).label)}</small></span><span class="brief-priority-meta"><strong>${num(item.price, 2)} ${escapeHtml(item.unit || "")}</strong><small>交易日 ${escapeHtml(item.date || "待确认")}</small></span><span class="brief-priority-change"><strong>${pct(item.change_30d)}</strong><small>30日变化</small></span><span class="brief-priority-risk"><strong>${escapeHtml(item.up_probability ?? "—")}%</strong><small>模型估算</small></span><span class="brief-priority-action">查看依据</span></button>`,
+            `<button type="button" class="brief-priority-item ${riskClass(item)}" data-brief-material="${escapeHtml(item.material_id)}" aria-label="查看${escapeHtml(item.material_name)}原料详情"><span class="brief-priority-head"><strong>${escapeHtml(item.material_name)}</strong><small>${escapeHtml(basisInfo(item).label)}</small></span><span class="brief-priority-meta"><strong>${num(item.price, 2)} ${escapeHtml(item.unit || "")}</strong><small>交易日 ${escapeHtml(item.date || "待确认")}</small></span><span class="brief-priority-change"><strong>${pct(item.change_30d)}</strong><small>30日变化</small></span><span class="brief-priority-risk"><strong>${scoreLabel(item)}</strong><small>满分100</small></span><span class="brief-priority-action">查看依据</span></button>`,
         )
         .join("") || '<p class="empty">暂无原料行情，请稍后重新载入。</p>');
   }
@@ -1192,10 +1287,10 @@
         )
       )
         return false;
-      if (state.filter === "high" && item.risk_level !== "高") return false;
+      if (state.filter === "high" && !highRisk(item)) return false;
       if (
         state.filter === "rising" &&
-        !(finite(item.change_1d) && Number(item.change_1d) > 0)
+        !(dayMove(item) > 0)
       )
         return false;
       if (state.filter === "real" && basisInfo(item).cls !== "real")
@@ -1214,10 +1309,10 @@
             "zh-CN",
           )
         : value(
-            b[state.sort === "change30" ? "change_30d" : "up_probability"],
+            state.sort === "change30" ? b.change_30d : riskValue(b),
           ) -
             value(
-              a[state.sort === "change30" ? "change_30d" : "up_probability"],
+              state.sort === "change30" ? a.change_30d : riskValue(a),
             ) ||
           String(a.material_name || "").localeCompare(
             String(b.material_name || ""),
@@ -1232,7 +1327,7 @@
     const rows = filteredRows();
     const filterLabels = {
       high: "高风险",
-      rising: "今日上涨",
+      rising: "当日独立上涨",
       real: "真实行情",
       proxy: "上游代理指标",
       news: "有匹配新闻",
@@ -1248,7 +1343,7 @@
       "briefResultCount",
       `${scope} · 显示 ${rows.length}/${categoryRows().length} 项`,
     );
-    target.innerHTML = `<div class="table-wrap"><table class="brief-table"><thead><tr><th scope="col">原料 / 交易日</th><th>最新价 / 指标值</th><th>1日</th><th>30日</th><th>90日</th><th>涨价概率<small>模型估算</small></th><th>继续查看</th></tr></thead><tbody>${rows.map((item) => `<tr><td><button type="button" class="material-link" data-brief-material="${escapeHtml(item.material_id)}" aria-label="查看${escapeHtml(item.material_name)}原料详情">${escapeHtml(item.material_name)}</button><small class="brief-row-meta">${escapeHtml(item.date || "待确认")} · ${escapeHtml(item.category || "")}</small></td><td><strong>${num(item.price, 2)} ${escapeHtml(item.unit || "")}</strong><br>${basisBadge(item)}</td><td>${pct(item.change_1d)}</td><td>${pct(item.change_30d)}</td><td>${pct(item.change_90d)}</td><td><span class="probability ${riskClass(item)}">${escapeHtml(item.up_probability ?? "—")}%</span></td><td class="brief-table-actions"><a href="${escapeHtml(trendHref(item.material_id, "chart"))}">价格趋势</a><a href="${escapeHtml(trendHref(item.material_id, "history"))}">历史明细</a></td></tr>`).join("") || '<tr><td colspan="7" class="empty">没有匹配的原料。<button type="button" class="quiet-button" data-brief-reset>清除条件，查看全部</button></td></tr>'}</tbody></table></div>`;
+    target.innerHTML = `<div class="table-wrap"><table class="brief-table"><thead><tr><th scope="col">原料 / 交易日</th><th>最新价 / 指标值</th><th>较前次</th><th>30日</th><th>90日</th><th>上涨风险分<small>满分100</small></th><th>继续查看</th></tr></thead><tbody>${rows.map((item) => `<tr><td><button type="button" class="material-link" data-brief-material="${escapeHtml(item.material_id)}" aria-label="查看${escapeHtml(item.material_name)}原料详情">${escapeHtml(item.material_name)}</button><small class="brief-row-meta">${escapeHtml(item.date || "待确认")} · ${escapeHtml(item.category || "")}</small></td><td><strong>${num(item.price, 2)} ${escapeHtml(item.unit || "")}</strong><br>${basisBadge(item)}</td><td>${pct(item.change_1d)}</td><td>${pct(item.change_30d)}</td><td>${pct(item.change_90d)}</td><td><span class="probability ${riskClass(item)}">${scoreLabel(item)}</span></td><td class="brief-table-actions"><a href="${escapeHtml(trendHref(item.material_id, "chart"))}">价格趋势</a><a href="${escapeHtml(trendHref(item.material_id, "history"))}">历史明细</a></td></tr>`).join("") || '<tr><td colspan="7" class="empty">没有匹配的原料。<button type="button" class="quiet-button" data-brief-reset>清除条件，查看全部</button></td></tr>'}</tbody></table></div>`;
     document
       .querySelectorAll("[data-brief-filter]")
       .forEach((button) =>
@@ -1271,10 +1366,10 @@
           const items = (bucket.materials || [])
             .map((id) => byId.get(id))
             .filter(Boolean);
-          const evaluatedItems = items.filter((item) => !item.reference_only);
+          const evaluatedItems = items.filter((item) => !item.reference_only && scored(item));
           const avg = evaluatedItems.length
             ? evaluatedItems.reduce(
-                (sum, item) => sum + Number(item.up_probability || 0),
+                (sum, item) => sum + Number(riskValue(item) || 0),
                 0,
               ) / evaluatedItems.length
             : null;
@@ -1282,14 +1377,15 @@
             .slice()
             .sort(
               (a, b) =>
-                Number(b.up_probability || 0) - Number(a.up_probability || 0),
+                Number(riskValue(b) || 0) - Number(riskValue(a) || 0),
             )[0];
-          return `<details class="component-card ${state.category === bucket.name ? "is-active" : ""}" ${state.category === bucket.name ? "open" : ""}><summary class="component-head"><h3>${escapeHtml(bucket.name)}</h3><span>${escapeHtml(bucket.share ?? "—")}%<small>配置参考占比</small></span></summary><p>${escapeHtml(bucket.boss_focus || "维持日度跟踪。")}</p><div class="component-meta"><span>类内平均涨价模型值 ${avg === null ? "—" : Math.round(avg)}%</span>${top ? `<button type="button" class="material-link" data-brief-material="${escapeHtml(top.material_id)}">重点 ${escapeHtml(shortName(top))} · ${escapeHtml(top.up_probability ?? "—")}%</button>` : ""}</div><button type="button" class="component-filter" data-brief-category="${escapeHtml(bucket.name)}" aria-pressed="${state.category === bucket.name}">查看关联原料 ${items.length} 项</button></details>`;
+          return `<details class="component-card ${state.category === bucket.name ? "is-active" : ""}" ${state.category === bucket.name ? "open" : ""}><summary class="component-head"><h3>${escapeHtml(bucket.name)}</h3><span>${escapeHtml(bucket.share ?? "—")}%<small>配置参考占比</small></span></summary><p>${escapeHtml(bucket.boss_focus || "维持日度跟踪。")}</p><div class="component-meta"><span>类内平均风险 ${avg === null ? "待核" : Math.round(avg) + " 分"}</span>${top ? `<button type="button" class="material-link" data-brief-material="${escapeHtml(top.material_id)}">重点 ${escapeHtml(shortName(top))} · ${scoreLabel(top)}</button>` : ""}</div><button type="button" class="component-filter" data-brief-category="${escapeHtml(bucket.name)}" aria-pressed="${state.category === bucket.name}">查看关联原料 ${items.length} 项</button></details>`;
         })
         .join("") || '<p class="empty">暂无产品大类配置。</p>';
   }
 
   function renderIndexChart() {
+    setText("indexCoverage", indexCoverageText());
     const svg = el("indexChart");
     if (!svg) return;
     const sorted = (data.index_history || [])
@@ -1411,7 +1507,7 @@
     );
     const news = Array.isArray(item.matched_news) ? item.matched_news : [];
     const metrics = [
-      ["1日变化", item.change_1d],
+      ["较前次变化", item.change_1d],
       ["7日变化", item.change_7d],
       ["30日变化", item.change_30d],
       ["90日变化", item.change_90d],
@@ -1427,7 +1523,9 @@
       )
       .join("，");
     const actions =
-      item.risk_level === "高"
+      !scored(item)
+        ? ["核实报价日期、规格及缺失的基期数据", "暂不依据该条目作出锁价或补货决定"]
+        : item.risk_level === "高"
         ? [
             "优先复核未锁价需求及报价有效期",
             "向供应商确认交期、锁价条件与替代料",
@@ -1438,7 +1536,7 @@
             "供应商如提出调价，核验原料变化与传导依据",
             "结合实际需求安排采购，不因单一指标直接下单",
           ];
-    body.innerHTML = `<div class="detail-meta">${basisBadge(item)}<span>${escapeHtml(item.category || "")}</span><span>交易日 ${escapeHtml(item.date || "待确认")}</span></div><section class="detail-hero"><div><span>${basis.cls === "proxy" ? "最新代理指标" : "最新价格"}</span><strong>${num(item.price, 2)} ${escapeHtml(item.unit || "")}</strong></div><div><span>涨价概率 · 模型估算</span><strong class="${riskClass(item)}">${escapeHtml(item.up_probability ?? "—")}%</strong><small>${escapeHtml(item.risk_level || "观察")} · ${escapeHtml(item.trend || "持续观察")}</small></div></section><section class="detail-section"><h3>价格变化与关注依据</h3><div class="detail-metrics">${metrics.map(([label, value]) => `<div><span>${label}</span><strong>${pct(value)}</strong></div>`).join("")}</div><p class="detail-evidence">${escapeHtml(evidence ? `${evidence}。请结合不同周期方向核对报价。` : "暂无可比区间变化，请先核实历史覆盖。")}</p><p class="detail-muted">30日波动率 ${finite(item.volatility_30d) ? `${num(item.volatility_30d, 2)}%` : "暂无记录"}${finite(item.future_premium_pct) ? ` · 期现升贴水 ${plainPct(item.future_premium_pct)}` : ""}</p><p class="detail-muted">涨价概率是综合趋势、波动与新闻的模型提示，不等于实际涨价结果或未来涨幅。</p></section><section class="detail-section"><h3>采购跟进建议</h3><ol>${actions.map((action) => `<li>${escapeHtml(action)}</li>`).join("")}</ol><p class="detail-caution">需结合实际规格、需求和供应商报价核验；此处不生成采购订单。</p></section><section class="detail-section"><h3>来源、口径与覆盖</h3><dl class="detail-facts"><div><dt>行情来源</dt><dd>${escapeHtml(basis.source)}</dd></div><div><dt>价格口径</dt><dd>${escapeHtml(basis.label)} · ${escapeHtml(basis.hint)}</dd></div><div><dt>历史覆盖</dt><dd>${coverage ? `${escapeHtml(coverage.first_date || "—")} 至 ${escapeHtml(coverage.last_date || "—")} · ${escapeHtml(coverage.count ?? "—")}条可验证记录` : "暂无历史覆盖说明"}</dd></div>${aluminumSourceFacts(item)}</dl>${basis.cls === "proxy" ? '<p class="detail-caution">代理指标只能提示上游传导方向，不能当作该材料或部件的直接成交报价。</p>' : ""}<p class="detail-muted">${escapeHtml(item.notes && item.notes !== "NaN" ? item.notes : "暂无额外口径备注。")}</p></section><section class="detail-section"><h3>关联产品大类</h3><div class="detail-buckets">${buckets.length ? buckets.map((bucket) => `<article><strong>${escapeHtml(bucket.name)}</strong><p>${escapeHtml(bucket.boss_focus || "维持日度跟踪。")}</p></article>`).join("") : '<p class="detail-muted">暂无已配置的产品关联。</p>'}</div></section><section class="detail-section"><h3>匹配新闻 <small>${news.length}条</small></h3>${
+    body.innerHTML = `<div class="detail-meta">${basisBadge(item)}<span>${escapeHtml(item.category || "")}</span><span>交易日 ${escapeHtml(item.date || "待确认")}</span></div><section class="detail-hero"><div><span>${basis.cls === "proxy" ? "最新代理指标" : "最新价格"}</span><strong>${num(item.price, 2)} ${escapeHtml(item.unit || "")}</strong></div><div><span>上涨风险分 · 满分100</span><strong class="${riskClass(item)}">${scoreLabel(item)}</strong><small>${escapeHtml(item.risk_level || "观察")} · ${escapeHtml(item.trend || "持续观察")}</small></div></section><section class="detail-section"><h3>价格变化与关注依据</h3><div class="detail-metrics">${metrics.map(([label, value]) => `<div><span>${label}</span><strong>${pct(value)}</strong></div>`).join("")}</div>${relativeBasis(item)}<p class="detail-evidence">${escapeHtml(evidence ? `${evidence}。请结合不同周期方向核对报价。` : "暂无可比区间变化，请先核实历史覆盖。")}</p><p class="detail-muted">30日波动率 ${finite(item.volatility_30d) ? `${num(item.volatility_30d, 2)}%` : "暂无记录"}${finite(item.future_premium_pct) ? ` · 期现升贴水 ${plainPct(item.future_premium_pct)}` : ""}</p><p class="detail-muted">风险分结合趋势、波动与新闻，尚未校准为涨价概率。</p></section><section class="detail-section"><h3>采购跟进建议</h3><ol>${actions.map((action) => `<li>${escapeHtml(action)}</li>`).join("")}</ol><p class="detail-caution">需结合实际规格、需求和供应商报价核验；此处不生成采购订单。</p></section><section class="detail-section"><h3>来源、口径与覆盖</h3><dl class="detail-facts"><div><dt>行情来源</dt><dd>${escapeHtml(basis.source)}</dd></div><div><dt>价格口径</dt><dd>${escapeHtml(basis.label)} · ${escapeHtml(basis.hint)}</dd></div><div><dt>历史覆盖</dt><dd>${coverage ? `${escapeHtml(coverage.first_date || "—")} 至 ${escapeHtml(coverage.last_date || "—")} · ${escapeHtml(coverage.count ?? "—")}条可验证记录` : "暂无历史覆盖说明"}</dd></div>${aluminumSourceFacts(item)}</dl>${basis.cls === "proxy" ? '<p class="detail-caution">代理指标只能提示上游传导方向，不能当作该材料或部件的直接成交报价。</p>' : ""}<p class="detail-muted">${escapeHtml(item.notes && item.notes !== "NaN" ? item.notes : "暂无额外口径备注。")}</p></section><section class="detail-section"><h3>关联产品大类</h3><div class="detail-buckets">${buckets.length ? buckets.map((bucket) => `<article><strong>${escapeHtml(bucket.name)}</strong><p>${escapeHtml(bucket.boss_focus || "维持日度跟踪。")}</p></article>`).join("") : '<p class="detail-muted">暂无已配置的产品关联。</p>'}</div></section><section class="detail-section"><h3>匹配新闻 <small>${news.length}条</small></h3>${
       news.length
         ? news
             .map((item) => {
@@ -1492,10 +1590,14 @@
         ? `最新日覆盖：${coverage.latestTradeDateCount}/${coverage.totalCount}${coverage.laggingCount ? `；${coverage.laggingCount}项日期较早` : ""}`
         : "暂无日期覆盖说明",
       `采购成本压力评分：${finite(data.summary.pressure_index) ? Math.round(Number(data.summary.pressure_index)) : "暂无评分"}，${finite(data.summary.pressure_index) ? scoreText(Number(data.summary.pressure_index)) : "等待评估"}`,
+      coverageLine(),
+      indexCoverageText(),
+      ...(data.summary.reference_warnings || []).map(String),
+      ...(data.summary.quality_warnings || []).map(String),
       "重点原料：",
       ...top.map(
         (item) =>
-          `${item.material_name}：${num(item.price, 2)} ${item.unit || ""}；30日${plainPct(item.change_30d)}；涨价概率${item.up_probability ?? "—"}%（模型估算）；${basisInfo(item).label}；交易日${item.date || "待确认"}`,
+          `${item.material_name}：${num(item.price, 2)} ${item.unit || ""}；30日${plainPct(item.change_30d)}；上涨风险分${scoreLabel(item)}（满分100）；${basisInfo(item).label}；交易日${item.date || "待确认"}`,
       ),
       "采购跟进：",
       ...actions.map((action, index) => `${index + 1}. ${String(action)}`),

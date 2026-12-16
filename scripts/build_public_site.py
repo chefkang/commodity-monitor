@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import json
 import re
 import shutil
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
 
@@ -97,7 +98,7 @@ def runtime_loader(app_script: str, asset_version: str, *, include_internal_quot
               if (!/^\\d{{4}}-\\d{{2}}-\\d{{2}}$/.test(date)) return;
               var parsed = Date.parse(date + "T00:00:00Z");
               if (!Number.isFinite(parsed) || new Date(parsed).toISOString().slice(0, 10) !== date) return;
-              if (row.price === null || row.price === undefined || !Number.isFinite(Number(row.price))) return;
+              if (row.price === null || row.price === undefined || !Number.isFinite(Number(row.price)) || Number(row.price) <= 0) return;
               dates[row.material_id] = date;
             }});
             return dates;
@@ -110,6 +111,30 @@ def runtime_loader(app_script: str, asset_version: str, *, include_internal_quot
             var id = ids[i];
             if (!candidateDates[id] || candidateDates[id] < baseDates[id]) return false;
             if (candidateDates[id] > baseDates[id]) hasNewerDate = true;
+          }}
+          // Only trim dates outside the moving window. A rebuild with a few
+          // recent rows must not win over a complete price history.
+          if (Number(basePayload?.quality_version || 0) > Number(candidatePayload?.quality_version || 0)) return false;
+          var original = Array.isArray(basePayload?.history) ? basePayload.history : [];
+          if (original.length) {{
+            var incoming = Array.isArray(candidatePayload?.history) ? candidatePayload.history : [];
+            var last = Object.values(candidateDates).sort().pop();
+            if (!incoming.length || !last) return false;
+            var built = parseGeneratedAtMs(candidatePayload);
+            var anchor = built === null ? last : new Date(built + 8 * 3600000).toISOString().slice(0, 10);
+            var cutoff = new Date(Date.parse(anchor + "T00:00:00Z") - 180 * 86400000).toISOString().slice(0, 10);
+            var declared = candidatePayload.summary?.history_start_date;
+            if (declared && declared < cutoff) cutoff = declared;
+            var observed = new Set();
+            incoming.forEach(function (row) {{
+              if (row && row.material_id && row.date && row.provider !== "manual" &&
+                  Number.isFinite(Number(row.price)) && Number(row.price) > 0)
+                observed.add(row.material_id + ":" + row.date);
+            }});
+            if (original.some(function (row) {{
+              return row && row.material_id && row.provider !== "manual" && row.date >= cutoff &&
+                Number(row.price) > 0 && !observed.has(row.material_id + ":" + row.date);
+            }})) return false;
           }}
           if (hasNewerDate || (!ids.length && Object.keys(candidateDates).length)) return true;
           var baseGeneratedAt = parseGeneratedAtMs(basePayload);
@@ -185,16 +210,62 @@ def version_stylesheet(html: str, filename: str, asset_version: str) -> str:
     )
 
 
-def is_public_brief(path: Path) -> bool:
-    return re.fullmatch(r"\d{4}-\d{2}-\d{2}\.md", path.name) is not None
+def verified_data() -> tuple[bytes, dict]:
+    """Check the exact bytes that will be deployed, before changing the last good build."""
+    try:
+        from market_quality import QUALITY_VERSION, assert_public_payload
+    except ModuleNotFoundError:
+        from scripts.market_quality import QUALITY_VERSION, assert_public_payload
+
+    raw = (DASHBOARD / "data.js").read_bytes()
+    match = re.fullmatch(
+        r"\s*window\.COMMODITY_MONITOR_DATA\s*=\s*(\{.*\})\s*;?\s*",
+        raw.decode("utf-8-sig"), re.S,
+    )
+    if not match:
+        raise ValueError("Unexpected public data script")
+    payload = json.loads(match.group(1))
+    if not isinstance(payload.get("latest"), list):
+        raise ValueError("Missing public latest rows")
+    assert_public_payload(payload)
+    if payload != {"latest": []} and payload.get("quality_version", 0) < QUALITY_VERSION:
+        raise ValueError("Regenerate market data before building the public site")
+    return raw, payload
+
+
+def verified_briefs(payload: dict) -> dict[str, bytes]:
+    """A date in a filename proves nothing about the body or its provenance."""
+    if not payload["latest"]:
+        # Allow only heading-only templates in an empty preview. Never pass a body through.
+        templates = {}
+        for path in (ROOT / "briefs").glob("????-??-??.md"):
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}\.md", path.name) or path.is_symlink():
+                continue
+            raw = path.read_bytes()
+            if re.fullmatch(rb"# (?:[a-zA-Z]{1,16} )?public daily brief(?:\r?\n)?", raw):
+                templates[path.name] = raw
+        return templates
+
+    # Derive the brief exclusively from the checked structured public observations.
+    # Past local reports and free-form procurement notes remain private, untouched.
+    from commodity_monitor import make_brief, render_brief_markdown
+
+    day = date.fromisoformat(payload["summary"]["as_of_date"]).isoformat()
+    brief = make_brief({}, payload["latest"], payload["summary"], payload.get("news", []))
+    return {day + ".md": render_brief_markdown(brief).encode("utf-8")}
 
 
 def main() -> int:
+    raw_data, payload = verified_data()
+    public_briefs = verified_briefs(payload)
     PUBLIC.mkdir(parents=True, exist_ok=True)
     briefs_public = PUBLIC / "briefs"
+    if briefs_public.resolve() != PUBLIC.resolve() / "briefs" or briefs_public.resolve() == (ROOT / "briefs").resolve():
+        raise ValueError("Public briefs must use their own output directory")
     briefs_public.mkdir(parents=True, exist_ok=True)
 
-    for filename in ["report.css", "report.js", "styles.css", "app.js", "data.js"]:
+    (PUBLIC / "data.js").write_bytes(raw_data)
+    for filename in ["report.css", "report.js", "styles.css", "app.js"]:
         copy_file(DASHBOARD / filename, PUBLIC / filename)
 
     assets = DASHBOARD / "assets"
@@ -219,14 +290,11 @@ def main() -> int:
     )
     (PUBLIC / "trend.html").write_text(trend_html, encoding="utf-8")
 
-    briefs = ROOT / "briefs"
-    if briefs.exists():
-        for existing in briefs_public.glob("*.md"):
-            if not is_public_brief(existing):
-                existing.unlink(missing_ok=True)
-        for brief in briefs.glob("*.md"):
-            if is_public_brief(brief):
-                copy_file(brief, briefs_public / brief.name)
+    for existing in briefs_public.glob("*.md"):
+        if existing.is_symlink() or existing.name not in public_briefs:
+            existing.unlink(missing_ok=True)
+    for name, contents in public_briefs.items():
+        (briefs_public / name).write_bytes(contents)
 
     readme = f"""# 大宗商品价格日报在线版
 

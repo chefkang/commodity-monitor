@@ -44,6 +44,11 @@ def verify_payload(
     *,
     optional_ids: set[str] | None = None,
 ) -> dict:
+    from market_quality import assert_public_payload, lost_history
+    assert_public_payload(candidate)
+    issues = lost_history(previous, candidate)
+    if issues:
+        raise ValueError(f"Market history regression: {issues}")
     current = price_rows(candidate)
     baseline = price_rows(previous)
     # An optional benchmark may await its first verified observation. Once it
@@ -90,6 +95,8 @@ def main() -> int:
     args = parser.parse_args()
     candidate = json.loads((ROOT / "data/latest.json").read_text(encoding="utf-8"))
     config = json.loads((ROOT / "config/materials.json").read_text(encoding="utf-8"))
+    if candidate.get("quality_version") != 2:
+        raise ValueError("Unverified market calculation version")
     public_materials = [item for item in config["materials"] if item.get("provider") != "manual"]
     expected = {
         item["id"] for item in public_materials

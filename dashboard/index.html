@@ -110,7 +110,7 @@
             ></svg>
           </div>
           <p class="chart-help">
-            移动到曲线查看日期与数值；键盘可用左右方向键。综合指数与采购成本压力评分口径不同。
+            移动到曲线或按左右键查看日期与数值。<span id="indexCoverage"></span>
           </p>
           <section class="metric-grid" aria-label="快速筛选行情">
             <button class="metric-card" data-quick-filter="all">
@@ -118,12 +118,12 @@
               ><small>查看全部行情</small>
             </button>
             <button class="metric-card" data-quick-filter="high">
-              <span>高风险</span><strong id="highRiskCount">--</strong
-              ><small>涨价概率 ≥65%</small>
+              <span>独立高风险</span><strong id="highRiskCount">--</strong
+              ><small>独立行情 ≥65分</small>
             </button>
             <button class="metric-card" data-quick-filter="rising">
-              <span>今日上涨</span><strong id="risingCount">--</strong
-              ><small>较上一有效价格</small>
+              <span>当日上涨</span><strong id="risingCount">--</strong
+              ><small>仅当天独立行情</small>
             </button>
             <button class="metric-card" data-quick-filter="news">
               <span>新闻风险</span><strong id="newsRiskCount">--</strong
@@ -186,8 +186,8 @@
             ><span>关注范围</span
             ><select id="riskFilter">
               <option value="all">全部行情</option>
-              <option value="high">高风险 ≥65%</option>
-              <option value="rising">今日上涨</option>
+              <option value="high">独立高风险 ≥65分</option>
+              <option value="rising">当日独立上涨</option>
               <option value="news">有匹配新闻</option>
               <option value="real">真实行情</option>
               <option value="proxy">上游代理指标</option>
@@ -196,7 +196,7 @@
           <label
             ><span>排序</span
             ><select id="sortSelect">
-              <option value="risk">涨价概率从高到低</option>
+              <option value="risk">上涨风险分从高到低</option>
               <option value="change30">30日涨幅从高到低</option>
               <option value="name">原料名称</option>
             </select></label
@@ -209,11 +209,11 @@
                 <th>品种 / 交易日</th>
                 <th>类别</th>
                 <th>最新价 / 指标值</th>
-                <th>1日</th>
+                <th>较前次</th>
                 <th>7日</th>
                 <th>30日</th>
                 <th>90日</th>
-                <th>涨价概率<small>模型估算</small></th>
+                <th>上涨风险分<small>0–100 分</small></th>
                 <th>趋势</th>
                 <th>口径与来源</th>
               </tr>
@@ -222,7 +222,7 @@
           </table>
         </div>
         <p class="table-note">
-          涨价概率为模型估算，仅供跟踪。上游代理指标反映传导方向，不等于该材料或供应商的直接报价。
+          上涨风险按 0–100 分展示，未校准为概率。上游代理指标反映传导方向，不等于该材料或供应商的直接报价。
         </p>
       </section>
       <section class="panel history-section" aria-label="历史价格查询">
@@ -450,7 +450,7 @@
               if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return;
               var parsed = Date.parse(date + "T00:00:00Z");
               if (!Number.isFinite(parsed) || new Date(parsed).toISOString().slice(0, 10) !== date) return;
-              if (row.price === null || row.price === undefined || !Number.isFinite(Number(row.price))) return;
+              if (row.price === null || row.price === undefined || !Number.isFinite(Number(row.price)) || Number(row.price) <= 0) return;
               dates[row.material_id] = date;
             });
             return dates;
@@ -463,6 +463,30 @@
             var id = ids[i];
             if (!candidateDates[id] || candidateDates[id] < baseDates[id]) return false;
             if (candidateDates[id] > baseDates[id]) hasNewerDate = true;
+          }
+          // Only trim dates outside the moving window. A rebuild with a few
+          // recent rows must not win over a complete price history.
+          if (Number(basePayload?.quality_version || 0) > Number(candidatePayload?.quality_version || 0)) return false;
+          var original = Array.isArray(basePayload?.history) ? basePayload.history : [];
+          if (original.length) {
+            var incoming = Array.isArray(candidatePayload?.history) ? candidatePayload.history : [];
+            var last = Object.values(candidateDates).sort().pop();
+            if (!incoming.length || !last) return false;
+            var built = parseGeneratedAtMs(candidatePayload);
+            var anchor = built === null ? last : new Date(built + 8 * 3600000).toISOString().slice(0, 10);
+            var cutoff = new Date(Date.parse(anchor + "T00:00:00Z") - 180 * 86400000).toISOString().slice(0, 10);
+            var declared = candidatePayload.summary?.history_start_date;
+            if (declared && declared < cutoff) cutoff = declared;
+            var observed = new Set();
+            incoming.forEach(function (row) {
+              if (row && row.material_id && row.date && row.provider !== "manual" &&
+                  Number.isFinite(Number(row.price)) && Number(row.price) > 0)
+                observed.add(row.material_id + ":" + row.date);
+            });
+            if (original.some(function (row) {
+              return row && row.material_id && row.provider !== "manual" && row.date >= cutoff &&
+                Number(row.price) > 0 && !observed.has(row.material_id + ":" + row.date);
+            })) return false;
           }
           if (hasNewerDate || (!ids.length && Object.keys(candidateDates).length)) return true;
           var baseGeneratedAt = parseGeneratedAtMs(basePayload);

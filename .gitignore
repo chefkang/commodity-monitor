@@ -16,3 +16,5 @@ __pycache__/
 .pytest_cache/
 data/public_references/backups/
 data/public_references/*.audit.jsonl
+/data/derived/
+/data/manual_prices.csv

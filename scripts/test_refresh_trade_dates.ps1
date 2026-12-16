@@ -1,4 +1,4 @@
-# Synthetic regression tests. Import function definitions through the AST only:
+﻿# Synthetic regression tests. Import function definitions through the AST only:
 # never execute either script's main body, scheduled tasks, refresh, or network I/O.
 $ErrorActionPreference = "Stop"
 $scriptRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -60,6 +60,16 @@ foreach ($path in @($healthPath, $triggerPath)) {
     $comparison = Compare-TradeDateContent $localFixture $same
     Assert-Equal $comparison.public_regressed $false "Equal mixed-date content is normal"
     Assert-Equal $comparison.same_item_count 36 "Equal dates remain comparable"
+
+    $full = New-SyntheticPayload "2026-12-01T10:00:00+08:00" $localDates
+    $thin = New-SyntheticPayload "2026-12-01T10:15:00+08:00" $localDates
+    $full | Add-Member NoteProperty history @([pscustomobject]@{material_id="abs"; date="2026-11-01"})
+    $thin | Add-Member NoteProperty history @([pscustomobject]@{material_id="abs"; date="2026-11-30"})
+    Assert-Equal (Compare-TradeDateContent $full $thin).public_regressed $true "Older missing base cannot be hidden by same row count"
+    $thin.history = $full.history
+    Assert-Equal (Compare-TradeDateContent $full $thin).public_regressed $false "Equal history is comparable"
+    $full | Add-Member NoteProperty quality_version 2
+    Assert-Equal (Compare-TradeDateContent $full $thin).public_regressed $true "No rollback to legacy calculations"
 
     $weekendLocal = New-SyntheticPayload "2026-11-29T09:10:00+08:00" @("2026-11-27", "2026-11-26")
     $weekendPublic = New-SyntheticPayload "2026-11-29T09:15:00+08:00" @("2026-11-27", "2026-11-26")

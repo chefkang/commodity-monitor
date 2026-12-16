@@ -46,6 +46,16 @@ def write_fixture(path: Path, rows):
 
 
 class ValidationTests(unittest.TestCase):
+    def test_mobile_and_desktop_range_separators(self):
+        row = html().replace('<td>￥23180 ~ 23280', '<td data-min="23180" data-max="23280">￥23180'
+                             '<span class="popular-range-spaced"> ~ </span>'
+                             '<span class="popular-range-tight">~</span>23280')
+        self.assertEqual(foshan.parse_foshan_html(row,TODAY,OBSERVED)[0]["price"],23230)
+        for bad in [row.replace('data-min="23180"','data-min="20530"'),
+                    row.replace("popular-range-tight", "unknown")]:
+            with self.assertRaises(ValueError):
+                foshan.parse_foshan_html(bad,TODAY,OBSERVED)
+
     def test_strict_record_normalizes_public_fields(self):
         row = foshan.validate_quote(quote(), TODAY)
         self.assertEqual(row["change_amount"], -40)

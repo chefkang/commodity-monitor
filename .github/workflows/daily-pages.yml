@@ -119,7 +119,7 @@ jobs:
           pip install -r requirements.txt
 
       - name: Refresh commodity data
-        run: python -u scripts/commodity_monitor.py --backfill-days 180
+        run: python -u scripts/commodity_monitor.py --backfill-days 180 --restore-published
 
       - name: Reject market date regressions
         run: python scripts/verify_market_data.py

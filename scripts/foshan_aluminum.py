@@ -250,9 +250,21 @@ def parse_foshan_html(html: str, today: date, observed_at: str) -> list[dict[str
             if date.fromisoformat(quote_day) > today:
                 raise ValueError("Source quote date is in the future")
             range_text = re.sub(r"[￥¥,\s]", "", labels[columns["range"]])
+            # The mobile and desktop separators coexist in the same public cell.
+            # Collapse only this verified pair, never two prices or an arbitrary token.
+            range_cell = cells[columns["range"]]
+            separators = [range_cell.select_one("."+name) for name in
+                          ("popular-range-spaced", "popular-range-tight")]
+            if all(s and s.get_text(strip=True) == "~" for s in separators):
+                range_text = range_text.replace("~~", "~", 1)
             interval = re.fullmatch(r"(\d+(?:\.\d+)?)[~～—–-](\d+(?:\.\d+)?)", range_text)
             if not interval:
                 raise ValueError("Unrecognized source low/high interval")
+            for node, attr, value in ((range_cell, "data-min", interval.group(1)),
+                                      (range_cell, "data-max", interval.group(2)),
+                                      (cells[columns["price"]], "data-avg", labels[columns["price"]])):
+                if node.has_attr(attr) and _money(node[attr]) != _money(value):
+                    raise ValueError("Price attribute conflicts with displayed quote")
             amount, magnitude = _change_from_cell(cells[columns["change"]])
             draft = {
                 "date": quote_day, "price": float(_money(labels[columns["price"]])),

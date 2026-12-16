@@ -27,6 +27,7 @@ import requests
 from bs4 import BeautifulSoup
 
 from foshan_aluminum import collect_foshan_rows
+import market_quality as quality
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -725,23 +726,34 @@ def build_derived_records(config: dict[str, Any], base_records: list[PriceRecord
     return records
 
 
-def merge_price_records(records: list[PriceRecord]) -> pd.DataFrame:
-    new_df = pd.DataFrame([record.to_dict() for record in records])
-    if PRICE_CSV.exists():
-        existing = pd.read_csv(PRICE_CSV, encoding="utf-8-sig")
-        combined = pd.concat([existing, new_df], ignore_index=True)
-    else:
-        combined = new_df
+def merge_price_records(records: list[PriceRecord], config=None, published=None) -> pd.DataFrame:
+    # The original price export is always read-only. Generic imports remain in memory.
+    if config is None:
+        frames = [pd.DataFrame([r.to_dict() for r in records])]
+        if PRICE_CSV.exists():
+            frames.insert(0, pd.read_csv(PRICE_CSV, encoding="utf-8-sig"))
+        return pd.concat(frames, ignore_index=True).drop_duplicates(["date","material_id"],keep="last")
+    sources = [quality.records(PRICE_CSV), quality.records(quality.SEED)]
+    if published and published.get("quality_version", 0) >= quality.QUALITY_VERSION:
+        quality.assert_public_payload(published)
+        sources.append(published["history"])
+    sources.extend([quality.records(quality.LEDGER), (r.to_dict() for r in records)])
+    base, rejected = quality.resolve(config, sources, now_cn().date())
+    winners = [PriceRecord(**r) for r in base]
+    proxies = build_derived_records(config, winners)
+    combined = pd.DataFrame([r.to_dict() for r in winners + proxies])
     if combined.empty:
-        return combined
-    combined["price"] = pd.to_numeric(combined["price"], errors="coerce")
-    combined = combined.dropna(subset=["date", "material_id", "price"])
-    combined["date"] = pd.to_datetime(combined["date"], errors="coerce").dt.date.astype(str)
-    combined = combined.dropna(subset=["date"])
-    combined = combined.sort_values(["material_id", "date", "provider"])
-    combined = combined.drop_duplicates(subset=["date", "material_id"], keep="last")
-    combined.to_csv(PRICE_CSV, index=False, encoding="utf-8-sig")
+        raise ValueError("No verified public observations")
+    combined = combined.sort_values(["material_id","date"]).reset_index(drop=True)
+    combined.attrs["excluded"] = rejected
     return combined
+
+
+def read_published_history() -> dict:
+    from verify_market_data import PUBLIC_DATA_URL, parse_public_payload
+    response = requests.get(PUBLIC_DATA_URL, params={"ledger":time.time_ns()}, timeout=30)
+    response.raise_for_status()
+    return parse_public_payload(response.content.decode("utf-8-sig"))
 
 
 def fetch_news(config: dict[str, Any], max_items: int = 50) -> tuple[list[dict[str, Any]], list[str]]:
@@ -885,81 +897,133 @@ def title_has_stale_month(title: str, today: date) -> bool:
 
 
 def news_signal_for_material(material: dict[str, Any], news: list[dict[str, Any]]) -> tuple[float, list[dict[str, Any]]]:
-    keywords = [str(keyword).lower() for keyword in material.get("keywords", [])]
+    # Chinese text has no spaces around codes. Guard the Latin edges only:
+    # PC塑料 matches PC, but PCB, PCBA and unrelated English words do not.
+    patterns = []
+    for keyword in material.get("keywords", []):
+        term = str(keyword).strip()
+        if not term:
+            continue
+        left = r"(?<![A-Za-z0-9])" if term[0].isascii() and term[0].isalnum() else ""
+        right = r"(?![A-Za-z0-9])" if term[-1].isascii() and term[-1].isalnum() else ""
+        patterns.append(re.compile(left + re.escape(term) + right, re.IGNORECASE))
     matched: list[dict[str, Any]] = []
     signal = 0.0
+    seen = set()
     for item in news:
-        title = item.get("title", "")
-        text = title.lower()
-        if any(keyword and keyword in text for keyword in keywords):
+        title = clean_text(item.get("title"))
+        if title not in seen and any(pattern.search(title) for pattern in patterns):
+            seen.add(title)
             matched.append(item)
-            signal += float(item.get("signal", 0))
+            signal += clean_float(item.get("signal")) or 0.0
     return clamp(signal, -4, 4), matched[:4]
 
 
-def pct_since(group: pd.DataFrame, current_date: date, current_price: float, days: int) -> float | None:
+MAX_BASE_LAG_DAYS = 3  # Natural-day target. Permit an ordinary weekend, never an arbitrary older quote.
+MIN_VOLATILITY_OBSERVATIONS = 10
+
+
+def comparison_base(group: pd.DataFrame, current_date: date, days: int) -> tuple[str | None, float | None]:
+    """Last genuine quote at/before the target, with an explicit maximum displacement."""
     target = current_date - timedelta(days=days)
     prior = group[group["_date"] <= target]
     if prior.empty:
-        return None
-    old_price = clean_float(prior.iloc[-1]["price"])
-    if old_price is None or old_price == 0:
+        return None, None
+    row = prior.iloc[-1]
+    price = clean_float(row["price"])
+    if price is None or price <= 0 or (target - row["_date"]).days > MAX_BASE_LAG_DAYS:
+        return None, None
+    return row["_date"].isoformat(), price
+
+
+def pct_since(group: pd.DataFrame, current_date: date, current_price: float, days: int) -> float | None:
+    _, old_price = comparison_base(group, current_date, days)
+    if old_price is None or current_price <= 0:
         return None
     return (current_price / old_price - 1) * 100
 
 
 def daily_change(group: pd.DataFrame, latest_row: pd.Series) -> float | None:
-    explicit = clean_float(latest_row.get("daily_change_pct"))
-    if explicit is not None:
-        return explicit
+    # Some published "change" columns are relative to a different reference
+    # date. Preserve them for audit, never substitute them for adjacent prices.
     if len(group) < 2:
         return None
-    prev = clean_float(group.iloc[-2]["price"])
-    latest = clean_float(latest_row["price"])
-    if prev is None or latest is None or prev == 0:
+    return pct_since(group, latest_row["_date"], float(latest_row["price"]), 1)
+
+
+def volatility_30d(group: pd.DataFrame) -> float | None:
+    if group.empty:
         return None
-    return (latest / prev - 1) * 100
+    last = group.iloc[-1]["_date"]
+    recent = group[group["_date"] > last - timedelta(days=30)]
+    if len(recent) < MIN_VOLATILITY_OBSERVATIONS:
+        return None
+    gaps = pd.to_datetime(recent["_date"]).diff().dt.days
+    # Do not count a return across a long data gap as one daily change.
+    returns = recent["price"].astype(float).pct_change(fill_method=None)[gaps.between(1, 1 + MAX_BASE_LAG_DAYS)]
+    if len(returns) < MIN_VOLATILITY_OBSERVATIONS - 1:
+        return None
+    return clean_float(returns.std() * 100)
 
 
-def volatility_30d(group: pd.DataFrame) -> float:
-    recent = group.tail(30).copy()
-    if len(recent) < 4:
-        return 0.0
-    returns = recent["price"].astype(float).pct_change().dropna() * 100
-    if returns.empty:
-        return 0.0
-    return float(returns.std())
+def is_independent(item: dict[str, Any]) -> bool:
+    return item.get("provider") not in {"derived_from", "manual"} and not item.get("source_material_id")
+
+
+def is_today_source(item: dict[str, Any], day: str) -> bool:
+    return is_independent(item) and item.get("date") == day and (item.get("source_date") or day) == day
+
+
+def is_weighted(item: dict[str, Any]) -> bool:
+    return (not item.get("reference_only") and item.get("provider") != "manual"
+            and float(item.get("impact_weight", 1)) > 0)
 
 
 def make_latest(config: dict[str, Any], prices: pd.DataFrame, news: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     if prices.empty:
         return [], {}
 
+    as_of = now_cn().date()
     prices = prices.copy()
     prices["_date"] = pd.to_datetime(prices["date"], errors="coerce").dt.date
-    prices = prices.dropna(subset=["_date"])
+    prices["price"] = pd.to_numeric(prices["price"], errors="coerce")
+    prices = prices.dropna(subset=["_date", "price"])
+    prices = prices[(prices["_date"] <= as_of) & (prices["price"] > 0) & (prices["price"] < math.inf)]
 
     by_id = {item["id"]: item for item in config["materials"]}
     latest_rows: list[dict[str, Any]] = []
 
     for material_id, group in prices.sort_values(["material_id", "_date"]).groupby("material_id"):
-        group = group.sort_values("_date")
+        group = group.sort_values("_date").drop_duplicates("_date", keep="last")
         row = group.iloc[-1]
         current_price = float(row["price"])
         current_date = row["_date"]
         material = by_id.get(material_id, {})
-        change_1d = daily_change(group, row)
-        change_7d = pct_since(group, current_date, current_price, 7)
-        change_30d = pct_since(group, current_date, current_price, 30)
-        change_90d = pct_since(group, current_date, current_price, 90)
+        for field in ("unit", "tax_basis"):
+            if field in group:
+                group = group[group[field].fillna("") == clean_text(row.get(field))]
+        bases = {f"{days}d": comparison_base(group, current_date, days) for days in (1, 7, 30, 90)}
+        def change(key: str) -> float | None:
+            base = bases[key][1]
+            return (current_price / base - 1) * 100 if base is not None else None
+        change_1d, change_7d, change_30d, change_90d = (change(k) for k in ("1d", "7d", "30d", "90d"))
         vol = volatility_30d(group)
 
         future_premium_pct = None
         dominant = clean_float(row.get("dominant_contract_price"))
-        if dominant is not None and current_price:
+        if dominant is not None and dominant > 0 and current_price:
             future_premium_pct = (dominant / current_price - 1) * 100
 
-        news_signal, matched_news = news_signal_for_material(material, news) if material else (0.0, [])
+        _, matched_news = news_signal_for_material(material, news) if material else (0.0, [])
+        # News and volatility are separate evidence, not proof of a price rise.
+        missing = [str(d) for d in (7, 30, 90) if bases[f"{d}d"][1] is None]
+        reasons = []
+        if missing:
+            reasons.append("缺少" + "、".join(missing) + "日有效基期")
+        if vol is None:
+            reasons.append("近30日连续报价样本不足")
+        if len(pd.bdate_range(current_date + timedelta(days=1), as_of)) >= 3:
+            reasons.append("报价已滞后至少3个工作日，休市情况待核")
         score = 50.0
         if change_7d is not None:
             score += clamp(change_7d, -12, 12) * 1.1
@@ -969,20 +1033,22 @@ def make_latest(config: dict[str, Any], prices: pd.DataFrame, news: list[dict[st
             score += clamp(change_90d, -40, 40) * 0.18
         if future_premium_pct is not None:
             score += clamp(future_premium_pct * 1.8, -6, 6)
-        score += news_signal * 3.5
-        score += clamp(vol * 0.7, 0, 7)
-        probability = int(round(clamp(score, 5, 95)))
+        risk_score = None if reasons else int(round(clamp(score, 5, 95)))
 
-        if probability >= config["settings"]["high_risk_threshold"]:
+        if risk_score is None:
+            risk_level = "待核"
+        elif risk_score >= config["settings"]["high_risk_threshold"]:
             risk_level = "高"
-        elif probability >= config["settings"]["medium_risk_threshold"]:
+        elif risk_score >= config["settings"]["medium_risk_threshold"]:
             risk_level = "中偏高"
-        elif probability >= 45:
+        elif risk_score >= 45:
             risk_level = "观察"
         else:
             risk_level = "低"
 
-        if change_30d is not None and change_30d > 3:
+        if change_7d is None or change_30d is None:
+            trend = "待核"
+        elif change_30d > 3:
             trend = "上行"
         elif change_30d is not None and change_30d < -3:
             trend = "下行"
@@ -998,20 +1064,27 @@ def make_latest(config: dict[str, Any], prices: pd.DataFrame, news: list[dict[st
                 "material_id": material_id,
                 "material_name": clean_text(row.get("material_name"), material.get("name", material_id)),
                 "category": clean_text(row.get("category"), material.get("category", "")),
-                "date": row["date"],
+                "date": current_date.isoformat(),
                 "price": round(current_price, 4),
                 "unit": clean_text(row.get("unit"), material.get("unit", "")),
                 "source": clean_text(row.get("source")),
                 "provider": clean_text(row.get("provider")),
                 "symbol": clean_text(row.get("symbol")),
-                "source_date": clean_text(row.get("source_date"), row["date"]),
+                "source_date": clean_text(row.get("source_date"), current_date.isoformat()),
+                "source_material_id": material.get("source_material_id"),
+                "base_dates": {k: pair[0] for k, pair in bases.items()},
+                "base_prices": {k: pair[1] for k, pair in bases.items()},
+                "source_change_pct": clean_float(row.get("daily_change_pct")),
                 "change_1d": round(change_1d, 2) if change_1d is not None else None,
                 "change_7d": round(change_7d, 2) if change_7d is not None else None,
                 "change_30d": round(change_30d, 2) if change_30d is not None else None,
                 "change_90d": round(change_90d, 2) if change_90d is not None else None,
-                "volatility_30d": round(vol, 2),
+                "volatility_30d": round(vol, 2) if vol is not None else None,
+                "volatility_sample_count": int((group["_date"] > current_date - timedelta(days=30)).sum()),
                 "future_premium_pct": round(future_premium_pct, 2) if future_premium_pct is not None else None,
-                "up_probability": probability,
+                "risk_score": risk_score,
+                "up_probability": risk_score,  # Backward-compatible field name; not a calibrated probability.
+                "risk_note": "，".join(reasons),
                 "risk_level": risk_level,
                 "trend": trend,
                 "impact_weight": material.get("impact_weight", 1),
@@ -1023,24 +1096,42 @@ def make_latest(config: dict[str, Any], prices: pd.DataFrame, news: list[dict[st
             }
         )
 
-    weight_sum = sum(float(item.get("impact_weight", 1)) for item in latest_rows) or 1
-    pressure_index = sum(
-        float(item.get("impact_weight", 1)) * float(item.get("up_probability", 50))
-        for item in latest_rows
-    ) / weight_sum
-    rising_count = sum(1 for item in latest_rows if (item.get("change_1d") or 0) > 0)
-    high_risk_count = sum(1 for item in latest_rows if item.get("risk_level") == "高")
+    day = as_of.isoformat()
+    independent = [r for r in latest_rows if is_independent(r)]
+    today_rows = [r for r in independent if is_today_source(r, day)]
+    weighted = [r for r in latest_rows if is_weighted(r)]
+    weight_sum = sum(float(r["impact_weight"]) for r in weighted)
+    quoted_weight = sum(float(r["impact_weight"]) for r in weighted if r["date"] == day and r["source_date"] == day)
+    valid = [r for r in weighted if r["risk_score"] is not None]
+    pressure_index = None
+    if weight_sum and len(valid) == len(weighted):
+        pressure_index = round(sum(float(r["impact_weight"]) * r["risk_score"] for r in valid) / weight_sum, 1)
+    high_risk_count = sum(1 for r in independent if r["risk_level"] == "高")
     news_risk = sum(1 for item in news[:20] if item.get("signal", 0) > 0)
 
+    warnings = []
+    unresolved = [r["material_name"] for r in independent if r["risk_score"] is None]
+    if unresolved:
+        warnings.append("报价或历史暂不足，暂停评分：" + "、".join(unresolved) + "。")
+    if len(valid) != len(weighted):
+        warnings.append("部分计权品种未达到评分要求，暂不计算采购压力总分。")
     summary = {
-        "pressure_index": round(pressure_index, 1),
-        "rising_count": rising_count,
+        "as_of_date": day,
+        "pressure_index": pressure_index,
+        "quality_warnings": warnings,
+        "index_coverage_pct": round(100 * quoted_weight / weight_sum, 2) if weight_sum else None,
+        "index_quoted_weight": quoted_weight,
+        "index_total_weight": weight_sum,
+        "independent_count": len(independent),
+        "today_independent_count": len(today_rows),
+        "rising_count": sum(1 for r in today_rows if (r.get("change_1d") or 0) > 0),
+        "falling_count": sum(1 for r in today_rows if (r.get("change_1d") or 0) < 0),
         "high_risk_count": high_risk_count,
         "tracked_count": len(latest_rows),
         "news_risk_count": news_risk,
     }
     summary.update(build_trade_date_summary(latest_rows))
-    latest_rows.sort(key=lambda item: (item["risk_level"] != "高", -item["up_probability"], item["material_name"]))
+    latest_rows.sort(key=lambda item: (item["risk_level"] != "高", -(item["risk_score"] or 0), item["material_name"]))
     return latest_rows, summary
 
 
@@ -1062,6 +1153,7 @@ def make_history(prices: pd.DataFrame, start_date: date) -> list[dict[str, Any]]
             "provider": clean_text(row.get("provider")),
             "source_date": clean_text(row.get("source_date"), row["date"]),
             "notes": clean_text(row.get("notes")),
+            "dominant_contract_price": clean_float(row.get("dominant_contract_price")),
             **reference_fields(row),
         }
         for _, row in df.iterrows()
@@ -1069,35 +1161,41 @@ def make_history(prices: pd.DataFrame, start_date: date) -> list[dict[str, Any]]
 
 
 def make_index_history(history: list[dict[str, Any]], latest: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    weights = {item["material_id"]: float(item.get("impact_weight", 1)) for item in latest}
-    by_material: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for row in history:
-        if weights.get(row["material_id"], 1.0) > 0:
-            by_material[row["material_id"]].append(row)
-
-    base_prices: dict[str, float] = {}
-    for material_id, rows in by_material.items():
-        rows.sort(key=lambda row: row["date"])
-        if rows and rows[0]["price"]:
-            base_prices[material_id] = float(rows[0]["price"])
-
-    by_date: dict[str, list[tuple[float, float]]] = defaultdict(list)
+    """Fixed basket. Only include dates when every weighted item was quoted."""
+    weights = {r["material_id"]: float(r.get("impact_weight", 1)) for r in latest if is_weighted(r)}
+    units = {r["material_id"]: r.get("unit") for r in latest}
+    by_date: dict[str, dict[str, float]] = defaultdict(dict)
     for row in history:
         material_id = row["material_id"]
-        base = base_prices.get(material_id)
-        if not base:
+        if material_id not in weights or row.get("source_date") not in (None, "", row["date"]):
             continue
-        weight = weights.get(material_id, 1.0)
-        if weight <= 0:
+        if units.get(material_id) and row.get("unit") != units[material_id]:
             continue
-        by_date[row["date"]].append((float(row["price"]) / base * 100, weight))
-
+        price = clean_float(row.get("price"))
+        if price is not None and price > 0:
+            by_date[row["date"]][material_id] = price
+    weight_sum = sum(weights.values())
+    base_date = None
     result = []
     for day, values in sorted(by_date.items()):
-        weight_sum = sum(weight for _, weight in values) or 1
-        index_value = sum(value * weight for value, weight in values) / weight_sum
-        result.append({"date": day, "value": round(index_value, 2)})
+        if len(values) != len(weights):
+            continue
+        if base_date is None:
+            base_date = day
+        index_value = sum(values[k] / by_date[base_date][k] * weight for k, weight in weights.items()) * 100 / weight_sum
+        result.append({"date": day, "value": round(index_value, 2), "base_date": base_date})
     return result
+
+
+def attach_index_metadata(summary: dict[str, Any], index_history: list[dict[str, Any]]) -> None:
+    summary["index_base_date"] = index_history[0].get("base_date", index_history[0]["date"]) if index_history else None
+    summary["index_as_of_date"] = index_history[-1]["date"] if index_history else None
+    if not index_history:
+        summary.setdefault("quality_warnings", []).append("缺少全篮同日报价，暂不展示综合价格指数。")
+    elif summary.get("index_as_of_date") != summary.get("as_of_date"):
+        summary.setdefault("quality_warnings", []).append(
+            f"综合指数仅使用全部计权品种均有报价的日期，最近完整日期为 {index_history[-1]['date']}。"
+        )
 
 
 def make_history_coverage(config: dict[str, Any], history: list[dict[str, Any]], start_date: date) -> list[dict[str, Any]]:
@@ -1130,27 +1228,29 @@ def make_history_coverage(config: dict[str, Any], history: list[dict[str, Any]],
 
 
 def make_brief(config: dict[str, Any], latest: list[dict[str, Any]], summary: dict[str, Any], news: list[dict[str, Any]]) -> dict[str, Any]:
+    day = summary.get("as_of_date") or now_cn().date().isoformat()
+    today_rows = [item for item in latest if is_today_source(item, day)]
     top_risers = sorted(
-        [item for item in latest if item.get("change_1d") is not None],
+        [item for item in today_rows if (item.get("change_1d") or 0) > 0],
         key=lambda item: item.get("change_1d") or 0,
         reverse=True,
     )[:5]
     top_fallers = sorted(
-        [item for item in latest if item.get("change_1d") is not None],
+        [item for item in today_rows if (item.get("change_1d") or 0) < 0],
         key=lambda item: item.get("change_1d") or 0,
     )[:5]
-    high_risk = [item for item in latest if item.get("risk_level") == "高"][:6]
+    high_risk = [item for item in latest if is_independent(item) and item.get("risk_level") == "高"]
 
     actions: list[str] = []
     for item in high_risk[:4]:
         actions.append(
-            f"{item['material_name']}涨价概率{item['up_probability']}%，建议核对未锁价订单、供应商交期和可替代料。"
+            f"{item['material_name']}上涨压力{item['up_probability']}分（报价日 {item['date']}），建议核对未锁价订单、供应商交期和可替代料。"
         )
     if not actions:
-        actions.append("目前未出现高风险品种，建议维持日度监控并重点观察短线上行品种。")
+        actions.append("已评分的独立行情中暂无高风险品种。未评分或仍待更新的品种请单独核价。")
 
     return {
-        "date": now_cn().date().isoformat(),
+        "date": day,
         "summary": summary,
         "top_risers": top_risers,
         "top_fallers": top_fallers,
@@ -1161,22 +1261,27 @@ def make_brief(config: dict[str, Any], latest: list[dict[str, Any]], summary: di
     }
 
 
-def write_brief_markdown(brief: dict[str, Any]) -> Path:
+def render_brief_markdown(brief: dict[str, Any]) -> str:
     day = brief["date"]
-    path = BRIEFS_DIR / f"{day}.md"
     trade_date_note = format_trade_date_coverage_note(brief["summary"])
+    summary = brief["summary"]
+    pressure = summary.get("pressure_index")
     lines = [
         f"# 大宗商品价格监测简报 {day}",
         "",
         "## 总览",
-        f"- 采购成本压力指数: {brief['summary'].get('pressure_index', '-')}/100",
-        f"- 高风险品种: {brief['summary'].get('high_risk_count', 0)} 个",
-        f"- 今日上涨品种: {brief['summary'].get('rising_count', 0)} 个",
-        f"- 跟踪品种: {brief['summary'].get('tracked_count', 0)} 个",
+        f"- 采购成本压力评分 {pressure}/100" if pressure is not None else "- 采购成本压力评分待核",
+        f"- 高风险独立行情 {summary.get('high_risk_count', 0)} 项",
+        f"- 当日独立行情已更新 {summary.get('today_independent_count', 0)}/{summary.get('independent_count', 0)} 项，"
+        f"上涨 {summary.get('rising_count', 0)} 项，下跌 {summary.get('falling_count', 0)} 项",
+        f"- 含代理指标共跟踪 {summary.get('tracked_count', 0)} 项",
     ]
+    if summary.get("index_coverage_pct") is not None:
+        lines.append(f"- 当日综合指数实报权重覆盖 {summary['index_coverage_pct']:.2f}%，只在计权品种全部到价时更新。")
     if trade_date_note:
-        lines.append(f"- 行情日期覆盖: {trade_date_note}")
-    refresh_warnings = brief["summary"].get("refresh_warnings", [])
+        lines.append(f"- 行情日期覆盖 {trade_date_note}")
+    refresh_warnings = [w for key in ("refresh_warnings", "reference_warnings", "quality_warnings")
+                        for w in (summary.get(key) or [])]
     if refresh_warnings:
         lines.extend(["", "## 刷新告警"])
         for warning in refresh_warnings:
@@ -1185,19 +1290,23 @@ def write_brief_markdown(brief: dict[str, Any]) -> Path:
     if brief["high_risk"]:
         for item in brief["high_risk"]:
             lines.append(
-                f"- {item['material_name']}: {item['price']}{item['unit']}，"
-                f"30日{fmt_pct(item.get('change_30d'))}，涨价概率{item['up_probability']}%，趋势{item['trend']}"
+                f"- {item['material_name']} {item['price']}{item['unit']}（{item['date']}），"
+                f"30日{fmt_pct(item.get('change_30d'))}，上涨压力{item['up_probability']}分，趋势{item['trend']}"
             )
     else:
-        lines.append("- 暂无高风险品种。")
+        lines.append("- 已评分的独立行情中暂无高风险品种。")
 
     lines.extend(["", "## 今日涨幅靠前"])
     for item in brief["top_risers"]:
-        lines.append(f"- {item['material_name']}: {fmt_pct(item.get('change_1d'))}，{item['price']}{item['unit']}")
+        lines.append(f"- {item['material_name']} {fmt_pct(item.get('change_1d'))}，{item['price']}{item['unit']}（{item['date']}）")
+    if not brief["top_risers"]:
+        lines.append("- 暂无当日可比上涨行情。")
 
     lines.extend(["", "## 今日跌幅靠前"])
     for item in brief["top_fallers"]:
-        lines.append(f"- {item['material_name']}: {fmt_pct(item.get('change_1d'))}，{item['price']}{item['unit']}")
+        lines.append(f"- {item['material_name']} {fmt_pct(item.get('change_1d'))}，{item['price']}{item['unit']}（{item['date']}）")
+    if not brief["top_fallers"]:
+        lines.append("- 暂无当日可比下跌行情。")
 
     lines.extend(["", "## 采购动作"])
     for action in brief["actions"]:
@@ -1214,11 +1323,16 @@ def write_brief_markdown(brief: dict[str, Any]) -> Path:
     lines.extend(
         [
             "",
-            "> 提醒: 概率用于采购风险预警，不构成投资建议；供应商合同价应以实际报价、账期、物流和规格为准。",
+            "> 上涨压力为规则评分，尚未校准为未来涨价概率。请结合实际报价、账期、物流和规格核对采购成本。",
             "",
         ]
     )
-    path.write_text("\n".join(lines), encoding="utf-8")
+    return "\n".join(lines)
+
+
+def write_brief_markdown(brief: dict[str, Any]) -> Path:
+    path = BRIEFS_DIR / f"{brief['date']}.md"
+    path.write_text(render_brief_markdown(brief), encoding="utf-8")
     return path
 
 
@@ -1289,6 +1403,8 @@ def write_dashboard_data(
     brief: dict[str, Any],
 ) -> None:
     payload = {
+        "quality_version": quality.QUALITY_VERSION,
+        "history_digest": quality.digest(history),
         "generated_at": now_cn().isoformat(),
         "currency": config["settings"].get("base_currency", "CNY"),
         "latest_trade_date": summary.get("latest_trade_date"),
@@ -1312,14 +1428,23 @@ def write_dashboard_data(
             "大沥铝材网·南海灵通（含票）公开参考 https://www.lvdingjia.com/price/nanhai1/",
             "上游价格代理指标",
             "Google News RSS",
-            "供应商人工报价文件 data/manual_prices.csv",
         ],
     }
-    LATEST_JSON.write_text(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
-    js = "window.COMMODITY_MONITOR_DATA = "
-    js += json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False)
-    js += ";\n"
-    DASHBOARD_DATA.write_text(js, encoding="utf-8")
+    quality.assert_public_payload(payload)
+    if LATEST_JSON.exists():
+        prior = json.loads(LATEST_JSON.read_text(encoding="utf-8-sig"))
+        from verify_market_data import verify_payload
+        verify_payload(payload, prior, set())
+        lost = quality.lost_history(prior, payload)
+        if lost:
+            raise ValueError(f"Refusing incomplete history: {lost}")
+    serialized = json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False)
+    # Immutable per-run evidence: retain the actual inputs shown to the buyer.
+    batch = now_cn().strftime("%Y%m%d/%H%M%S_%f")
+    evidence = {k:payload[k] for k in ("quality_version","generated_at","history_digest","summary","latest")}
+    quality.atomic_text(RUNTIME_DIR/"market_runs"/(batch+".json"), json.dumps(evidence,ensure_ascii=False,allow_nan=False))
+    quality.atomic_text(LATEST_JSON, serialized)
+    quality.atomic_text(DASHBOARD_DATA, "window.COMMODITY_MONITOR_DATA = " + serialized + ";\n")
 
 
 def main() -> int:
@@ -1327,6 +1452,7 @@ def main() -> int:
     parser.add_argument("--backfill-days", type=int, default=None, help="Days of history to refresh")
     parser.add_argument("--history-start", default=None, help="Start date for verified history, YYYY-MM-DD")
     parser.add_argument("--no-news", action="store_true", help="Skip news RSS fetch")
+    parser.add_argument("--restore-published", action="store_true", help="Import verified public history before a stateless CI build")
     args = parser.parse_args()
 
     ensure_dirs()
@@ -1378,20 +1504,14 @@ def main() -> int:
             reference_warnings.append(warning)
             log_status(warning, stream=sys.stderr)
 
-        manual_records = load_manual_records(today)
-        log_status(f"Manual quote records: {len(manual_records)}")
-        records.extend(manual_records)
-
-        derived_records = build_derived_records(config, records)
-        log_status(f"Derived records: {len(derived_records)}")
-        records.extend(derived_records)
-
+        # Supplier observations belong to the local procurement workflow only.
+        published = read_published_history() if args.restore_published else None
         if not records:
             log_status("No price records were fetched.", stream=sys.stderr)
             return 2
 
         log_status("Merging price history...")
-        prices = merge_price_records(records)
+        prices = merge_price_records(records, config, published)
         cached_news = load_cached_news()
         if args.no_news:
             news = cached_news
@@ -1421,19 +1541,24 @@ def main() -> int:
                 refresh_warnings.append(warning)
                 log_status(warning, stream=sys.stderr)
         latest, summary = make_latest(config, prices, news)
-        history = make_history(prices, start)
+        all_history = make_history(prices, date(2024,1,1))
+        history = [r for r in all_history if r["date"] >= start.isoformat()]
         history_coverage = make_history_coverage(config, history, start)
-        index_history = make_index_history(history, latest)
+        index_history = [r for r in make_index_history(all_history, latest) if r["date"] >= start.isoformat()]
+        attach_index_metadata(summary,index_history)
+        summary["quarantined_rows"] = prices.attrs.get("excluded", {})
+        summary["history_start_date"] = start.isoformat()
         if refresh_warnings:
             summary["refresh_warnings"] = refresh_warnings
         if reference_warnings:
             summary["reference_warnings"] = reference_warnings
         brief = make_brief(config, latest, summary, news)
-        brief_path = write_brief_markdown(brief)
-        summary["history_start_date"] = start.isoformat()
         write_dashboard_data(config, latest, summary, history, history_coverage, index_history, news, brief)
+        if not prices.empty:
+            quality.atomic_text(quality.LEDGER, prices.to_csv(index=False), "utf-8-sig")
+        brief_path = write_brief_markdown(brief)
 
-        log_status(f"Updated: {PRICE_CSV}")
+        log_status(f"Derived ledger: {quality.LEDGER}")
         log_status(f"Generated dashboard data: {DASHBOARD_DATA}")
         log_status(f"Generated brief: {brief_path}")
         log_status(f"Procurement pressure index: {summary.get('pressure_index')}/100")

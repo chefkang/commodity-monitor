@@ -99,6 +99,28 @@ function Get-TradeDateIndex {
   return $index
 }
 
+function Test-HistoryRegression {
+  param($LocalPayload, $PublicPayload)
+  if (-not $LocalPayload -or -not $PublicPayload) { return $false }
+  if ([int]$LocalPayload.quality_version -gt [int]$PublicPayload.quality_version) { return $true }
+  if (-not $LocalPayload.history) { return $false }
+  if (-not $PublicPayload.history) { return $true }
+  $cutoff = ConvertTo-TradeDateKey $PublicPayload.summary.history_start_date
+  $stamp = Parse-DateValue $PublicPayload.generated_at
+  if ($stamp) {
+    $window = $stamp.AddDays(-180).ToString("yyyy-MM-dd")
+    if (-not $cutoff -or $cutoff -gt $window) { $cutoff = $window }
+  } else { $cutoff = "" }
+  $keys = @{}
+  foreach ($r in $PublicPayload.history) {
+    if ($r.material_id -and $r.date) { $keys["$($r.material_id)|$($r.date)"] = $true }
+  }
+  foreach ($r in $LocalPayload.history) {
+    if ($r.date -ge $cutoff -and -not $keys.ContainsKey("$($r.material_id)|$($r.date)")) { return $true }
+  }
+  return $false
+}
+
 function Compare-TradeDateContent {
   param($LocalPayload, $PublicPayload)
 
@@ -128,9 +150,11 @@ function Compare-TradeDateContent {
   # morning. When material dates are available, their actual content is decisive.
   $localActualLatest = @($localDates.Values | Sort-Object -Descending | Select-Object -First 1)
   $declaredContentBehind = ($declaredBehind -and ($localDates.Count -eq 0 -or ($localActualLatest.Count -gt 0 -and $localActualLatest[0] -gt $publicLatest)))
-  $isRegressed = ($regressed.Count -gt 0 -or $missing.Count -gt 0 -or $declaredContentBehind)
+  $lostHistory = Test-HistoryRegression $LocalPayload $PublicPayload
+  $isRegressed = ($lostHistory -or $regressed.Count -gt 0 -or $missing.Count -gt 0 -or $declaredContentBehind)
   $isAdvanced = (-not $isRegressed -and ($advanced.Count -gt 0 -or ($localDates.Count -eq 0 -and $declaredAhead)))
   return [pscustomobject]@{
+    history_regressed = $lostHistory
     public_regressed = $isRegressed
     public_advanced = $isAdvanced
     local_dated_item_count = $localDates.Count
@@ -237,6 +261,9 @@ function Get-LocalState {
 
   return [pscustomobject]@{
     latest = @($latest.latest | Select-Object material_id, date)
+      quality_version = $latest.quality_version
+      history = $latest.history
+      summary = $latest.summary
     generated_at = Parse-DateValue $latest.generated_at
     latest_trade_date = $tradeDateCoverage.latest_trade_date
     latest_trade_date_count = $tradeDateCoverage.latest_trade_date_count
@@ -265,6 +292,9 @@ function Get-PublicState {
     return [pscustomobject]@{
       ok = $true
       latest = @($payload.latest | Select-Object material_id, date)
+      quality_version = $payload.quality_version
+      history = $payload.history
+      summary = $payload.summary
       generated_at = Parse-DateValue $payload.generated_at
       latest_trade_date = $tradeDateCoverage.latest_trade_date
       latest_trade_date_count = $tradeDateCoverage.latest_trade_date_count
